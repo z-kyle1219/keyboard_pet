@@ -1,0 +1,776 @@
+"""磁盘体检（只读）：找出 C 盘里的大块占用，并说清「这是什么」。
+
+设计红线（用户定稿 2026-10-30）：
+- **只读**：本模块只做 os.scandir / stat / getsize，绝不删除、移动、改名。
+  删除权永远在用户手里，我们只负责把话说清楚。
+- **不确定就说不确定**：路径不在规则表里就不给结论，绝不猜。
+- **每条结论带依据**：`evidence` 是给人看的，不是装饰——用户凭它判断。
+- **扫描有时间预算**：宁可少扫几项，也不能让界面卡住。
+
+三层识别（不是拍脑袋，是分层兜底）：
+
+    L1 已知位置  —— 环境变量 + SHGetKnownFolderPath
+                    跨用户名、跨机器、还能正确处理 OneDrive 重定向
+    L2 名字模式  —— node_modules / __pycache__ / *.vhdx
+                    这些名字在任何一台电脑上都一样，泛化能力最强
+    L3 内容特征  —— 看同级有什么文件，判断「这是项目还是残骸」
+                    孤儿判定：目录还在，主人没了
+
+为什么不硬编码路径表：给别人用的时候用户名、盘符、OneDrive 都可能不一样，
+硬编码的路径指向一个不存在的目录，功能就废了。所以路径表只做最后的兜底。
+"""
+import ctypes
+import os
+import shutil
+import time
+import uuid
+from ctypes import wintypes
+
+# ---------- 扫描参数 ----------
+DEFAULT_BUDGET = 20.0              # 整体扫描预算（秒）
+DEPTH_LIMIT = 5                    # 模式扫描最大深度
+BIG_FILE_THRESHOLD = 500 * 1024 * 1024   # 大文件门槛（500MB）
+BIG_FILE_LIMIT = 30                # 大文件最多列几项
+
+FILE_ATTRIBUTE_DIRECTORY = 0x10
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+# 这些目录体量巨大且无分析价值（或会拖死扫描），一律不深入。
+# AppData / 微信 / OneDrive 里的重点位置已经由 L1 规则表单独报了，
+# 这里再进去遍历只会白耗时间预算，还可能把同一块体积重复算两次。
+_PRUNE_DIRS = {
+    'winsxs', 'assembly', 'driverstore', 'servicing',
+    '$recycle.bin', 'system volume information',
+    'installer', 'softwaredistribution',
+    'appdata', 'application data', 'local settings',
+    'wechat files', 'xwechat_files', 'tencent files',
+    'onedrive', '$recycle.bin',
+    'node_modules', '__pycache__', '.git', '.venv', 'venv',
+    'site-packages', '.cache',
+}
+
+
+# ============================================================
+# 小工具
+# ============================================================
+def format_size(n):
+    """字节数转人话：0 B / 12.3 KB / 8.2 GB。"""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return '-'
+    if n <= 0:
+        return '0 B'
+    units = ('B', 'KB', 'MB', 'GB', 'TB')
+    value = float(n)
+    idx = 0
+    while value >= 1024 and idx < len(units) - 1:
+        value /= 1024
+        idx += 1
+    if idx == 0:
+        return f'{int(value)} B'
+    return f'{value:.1f} {units[idx]}'
+
+
+def human_age(seconds):
+    """秒数转「3 天前」这种人话。"""
+    if seconds is None:
+        return '-'
+    days = seconds / 86400.0
+    if days >= 365:
+        return f'{days / 365:.1f} 年前'
+    if days >= 1:
+        return f'{int(days)} 天前'
+    hours = seconds / 3600.0
+    if hours >= 1:
+        return f'{int(hours)} 小时前'
+    return f'{int(seconds / 60)} 分钟前'
+
+
+def _expired(deadline):
+    return deadline is not None and time.monotonic() > deadline
+
+
+def _is_reparse_stat(st):
+    """目录联接 / 符号链接（Docker、OneDrive 常用）。跟着进去会重复计数。"""
+    return bool(getattr(st, 'st_file_attributes', 0)
+                & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _is_dir_stat(st):
+    return bool(getattr(st, 'st_file_attributes', 0)
+                & FILE_ATTRIBUTE_DIRECTORY)
+
+
+# ============================================================
+# L1：已知位置（环境变量 + Known Folder，跨机器可用）
+# ============================================================
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ('Data1', wintypes.DWORD),
+        ('Data2', wintypes.WORD),
+        ('Data3', wintypes.WORD),
+        ('Data4', ctypes.c_ubyte * 8),
+    ]
+
+
+# 微软文档里的 Known Folder GUID。走这个 API 而不是拼 C:\Users\你\...，
+# 是因为用户开了 OneDrive 备份后「文档/下载」会被重定向到别的路径，
+# 拼字符串必然指向一个空目录。
+_KNOWN_FOLDERS = {
+    'documents': 'FDD39AD0-238F-46AF-ADB4-6C85480369C7',
+    'downloads': '374DE290-123F-4565-9164-39C4925E467B',
+    'desktop': 'B4BFCC3A-DB2C-424C-B029-7FE99A87C641',
+    'localappdata': 'F1B32785-6FBA-4FCF-9D55-7B8E7F157091',
+    'profile': '5E6C858F-0E22-4760-9AFE-EA3317B67173',
+}
+
+_KF_CACHE = {}
+
+
+def known_folder(name):
+    """取系统「已知文件夹」真实路径；失败返回 None（调用方走兜底）。"""
+    if name in _KF_CACHE:
+        return _KF_CACHE[name]
+    path = None
+    if os.name == 'nt':
+        try:
+            raw = uuid.UUID(_KNOWN_FOLDERS[name]).bytes_le
+            guid = _GUID()
+            ctypes.memmove(ctypes.byref(guid), raw, 16)
+            out = ctypes.c_wchar_p()
+            proc = ctypes.windll.shell32.SHGetKnownFolderPath
+            proc.argtypes = [ctypes.POINTER(_GUID), wintypes.DWORD,
+                             wintypes.HANDLE,
+                             ctypes.POINTER(ctypes.c_wchar_p)]
+            proc.restype = ctypes.c_long
+            hr = proc(ctypes.byref(guid), 0, None, ctypes.byref(out))
+            if hr == 0 and out.value:
+                path = out.value
+                ctypes.windll.ole32.CoTaskMemFree(
+                    ctypes.cast(out, ctypes.c_void_p))
+        except Exception:
+            path = None
+    _KF_CACHE[name] = path
+    return path
+
+
+def _resolve(hint):
+    """把规则里的「位置提示」解析成真实路径。"""
+    try:
+        kind = hint[0]
+        if kind == 'env':
+            return os.environ.get(hint[1]) or None
+        if kind == 'envjoin':
+            base = os.environ.get(hint[1])
+            return os.path.join(base, hint[2]) if base else None
+        if kind == 'windir':
+            return os.path.join(
+                os.environ.get('WINDIR', r'C:\Windows'), hint[1])
+        if kind == 'known':
+            return known_folder(hint[1])
+        if kind == 'knownjoin':
+            base = known_folder(hint[1])
+            return os.path.join(base, hint[2]) if base else None
+        if kind == 'home':
+            return os.path.join(os.path.expanduser('~'), hint[1])
+        if kind == 'literal':
+            return hint[1]
+    except Exception:
+        return None
+    return None
+
+
+# ============================================================
+# 规则表
+# ============================================================
+# 每一级说的是「删了会怎样」，不是「能不能删」：
+#   A 随时可删   —— 删了系统/软件自己会重建
+#   B 删了要重建 —— 能删，但要等它重新下载/编译一会儿
+#   C 你自己判断 —— 我们只报告位置和大小，不下结论
+KNOWN_RULES = [
+    {
+        'label': '系统临时文件',
+        'hints': [('env', 'TEMP'), ('windir', 'Temp')],
+        'level': 'A',
+        'older_than_days': 7,
+        'what': '程序运行时产生的临时文件，装软件、解压、升级都会往这里丢东西',
+        'advice': '这里统计的是 7 天前的部分，可以删，系统会自己重建；'
+                  '当天的不要动，可能有程序正在用',
+        'evidence': ['系统约定的临时目录（%TEMP%）'],
+    },
+    {
+        'label': 'Windows 更新缓存',
+        'hints': [('windir', r'SoftwareDistribution\Download')],
+        'level': 'A',
+        'what': '已经下载完的系统更新包，装完就没用了',
+        'advice': '删了系统需要时会重新下载；动手前建议先停 Windows Update 服务',
+        'evidence': ['微软更新分发目录（SoftwareDistribution\\Download）'],
+    },
+    {
+        'label': 'Windows 旧版本残留',
+        'hints': [('literal', r'C:\Windows.old'),
+                  ('literal', r'C:\$WINDOWS.~BT'),
+                  ('literal', r'C:\$WINDOWS.~WS')],
+        'level': 'A',
+        'what': '系统大版本升级时留下的旧系统备份，用于回滚',
+        'advice': '升级满 10 天后系统本来也会自动删；'
+                  '最稳的做法是「磁盘清理 → 清理系统文件」',
+        'evidence': ['系统升级残留目录'],
+    },
+    {
+        'label': '崩溃转储文件',
+        'hints': [('envjoin', 'LOCALAPPDATA', 'CrashDumps'),
+                  ('literal', r'C:\Windows\MEMORY.DMP')],
+        'level': 'A',
+        'what': '程序崩溃时写下的内存快照，只在排查崩溃时有用',
+        'advice': '可删，不影响任何程序的正常运行',
+        'evidence': ['系统崩溃转储目录'],
+    },
+    {
+        'label': '浏览器缓存',
+        'hints': [
+            ('envjoin', 'LOCALAPPDATA',
+             r'Google\Chrome\User Data\Default\Cache'),
+            ('envjoin', 'LOCALAPPDATA',
+             r'Microsoft\Edge\User Data\Default\Cache'),
+            ('envjoin', 'LOCALAPPDATA',
+             r'BraveSoftware\Brave-Browser\User Data\Default\Cache'),
+        ],
+        'level': 'A',
+        'what': '网页的图片、脚本缓存，用来让第二次打开变快',
+        'advice': '可删，只会让网页第一次打开慢一点点。'
+                  '注意：这只清缓存，不动 Cookie 和浏览历史',
+        'evidence': ['主流浏览器默认缓存目录'],
+    },
+    {
+        'label': 'pip 下载缓存',
+        'hints': [('envjoin', 'LOCALAPPDATA', r'pip\Cache')],
+        'level': 'B',
+        'what': 'pip 装过的安装包缓存，删了下次装要重新下载',
+        'advice': '可删；下次装同一个包会重新走网络',
+        'evidence': ['pip 默认缓存目录'],
+    },
+    {
+        'label': 'npm 下载缓存',
+        'hints': [('envjoin', 'LOCALAPPDATA', 'npm-cache'),
+                  ('envjoin', 'APPDATA', 'npm-cache')],
+        'level': 'B',
+        'what': 'npm 下载过的包缓存',
+        'advice': '可删；也可以直接 npm cache clean --force',
+        'evidence': ['npm 默认缓存目录'],
+    },
+    {
+        'label': 'conda 包缓存',
+        'hints': [('home', r'anaconda3\pkgs'),
+                  ('home', r'miniconda3\pkgs'),
+                  ('home', r'.conda\pkgs')],
+        'level': 'B',
+        'what': 'conda 装环境时留下的解压产物和下载包',
+        'advice': '可删；官方命令 conda clean --all 更稳',
+        'evidence': ['conda 默认包缓存目录'],
+    },
+    {
+        'label': '微信 / QQ 聊天文件',
+        'hints': [('knownjoin', 'documents', 'WeChat Files'),
+                  ('knownjoin', 'documents', 'xwechat_files'),
+                  ('knownjoin', 'documents', 'Tencent Files')],
+        'level': 'C',
+        'what': '聊天记录里的图片、视频、文件——真正的聊天数据库也在这里',
+        'advice': '别直接删。正确做法是在软件设置里把存储位置改到 D 盘，'
+                  '软件会自己迁移；这里删了聊天记录里的图片就没了',
+        'evidence': ['微信 / QQ 默认数据目录'],
+    },
+    {
+        'label': 'Docker 数据目录',
+        'hints': [('envjoin', 'LOCALAPPDATA', 'Docker')],
+        'level': 'B',
+        'what': 'Docker Desktop 的数据，镜像层和容器都在这里',
+        'advice': '别手动删。用 Docker Desktop 设置里的「清理磁盘镜像」；'
+                  '真正的大头通常是一个 .vhdx（见下方条目）',
+        'evidence': ['Docker Desktop 默认数据目录'],
+    },
+]
+
+# 名字模式：这些目录名在任何一台电脑上都一样，所以可以放心写死
+PATTERN_RULES = {
+    'node_modules': {
+        'label': 'node_modules（JS 依赖）',
+        'level': 'B',
+        'what': '前端项目装下来的依赖包，动辄几万个文件',
+        'advice': '可删，在项目里重新 npm install 就能完整重建',
+        'project_marks': ('package.json', 'package-lock.json',
+                          'pnpm-lock.yaml', 'yarn.lock'),
+        'orphan_note': '同级没有 package.json——项目主体已经不在了，基本是残骸',
+    },
+    '__pycache__': {
+        'label': '__pycache__（Python 字节码缓存）',
+        'level': 'B',
+        'what': 'Python 导入模块时生成的 .pyc 缓存',
+        'advice': '可删，下次运行 Python 会自动重建',
+        'sibling_ext': '.py',
+        'orphan_note': '同级没有 .py 文件——源码已经删了，只剩缓存',
+    },
+    '.venv': {
+        'label': '.venv（Python 虚拟环境）',
+        'level': 'B',
+        'what': '项目专用的 Python 环境和装好的依赖',
+        'advice': '可删，但项目要重新建环境并重装依赖',
+        'project_marks': ('pyproject.toml', 'requirements.txt', 'setup.py'),
+    },
+    'venv': {
+        'label': 'venv（Python 虚拟环境）',
+        'level': 'B',
+        'what': '项目专用的 Python 环境和装好的依赖',
+        'advice': '可删，但项目要重新建环境并重装依赖',
+        'project_marks': ('pyproject.toml', 'requirements.txt', 'setup.py'),
+    },
+    'target': {
+        'label': 'target（编译产物）',
+        'level': 'B',
+        'what': 'Rust / Maven 编译出来的中间文件和可执行文件',
+        'advice': '可删，重新编译即可（Rust 重新编译可能较慢）',
+        'project_marks': ('Cargo.toml', 'pom.xml', 'build.gradle'),
+    },
+    '.next': {
+        'label': '.next（Next.js 构建缓存）',
+        'level': 'B',
+        'what': 'Next.js 的构建产物和缓存',
+        'advice': '可删，下次 npm run build 会重新生成',
+        'project_marks': ('package.json', 'next.config.js', 'next.config.mjs'),
+    },
+    '.gradle': {
+        'label': '.gradle（Gradle 缓存）',
+        'level': 'B',
+        'what': 'Gradle 依赖和构建缓存',
+        'advice': '可删，下次构建会重新下载依赖',
+        'project_marks': ('settings.gradle', 'settings.gradle.kts',
+                          'build.gradle', 'build.gradle.kts'),
+    },
+    # build / dist 太通用（有些正版软件自带 build 目录），
+    # 所以只在「旁边有工程标记文件」时才认定，且只到 C 级
+    'build': {
+        'label': 'build（可能是构建输出）',
+        'level': 'C',
+        'what': '名字叫 build 的目录，绝大多数是编译输出，也可能是软件自带资源',
+        'advice': '先确认它属于哪个项目再决定，别直接删',
+        'project_marks': ('.git', 'package.json', 'pyproject.toml',
+                          'CMakeLists.txt', 'Cargo.toml', 'pom.xml'),
+        'require_marks': True,
+    },
+    'dist': {
+        'label': 'dist（可能是打包输出）',
+        'level': 'C',
+        'what': '打包产物目录，通常是可重新生成的',
+        'advice': '先确认它属于哪个项目再决定，别直接删',
+        'project_marks': ('.git', 'package.json', 'pyproject.toml',
+                          'Cargo.toml', 'setup.py'),
+        'require_marks': True,
+    },
+}
+
+# 后缀规则：按扩展名认，同样跨机器成立
+EXT_RULES = {
+    '.vhdx': {
+        'label': '虚拟磁盘（.vhdx）',
+        'level': 'B',
+        'what': 'WSL / Docker 的虚拟硬盘，系统里所有 Linux 数据都装在里面',
+        'advice': '不能直接删。它只会涨不会缩——先 compact：'
+                  'wsl --manage <发行版名> --set-sparse true；'
+                  '或整体搬走：Docker Desktop → Settings → Resources',
+        'min_size': 200 * 1024 * 1024,
+    },
+    '.vhd': {
+        'label': '虚拟磁盘（.vhd）',
+        'level': 'C',
+        'what': '虚拟机硬盘文件',
+        'advice': '确认是哪台虚拟机在用，别直接删',
+        'min_size': 200 * 1024 * 1024,
+    },
+    '.vmdk': {
+        'label': '虚拟机磁盘（.vmdk）',
+        'level': 'C',
+        'what': 'VMware 虚拟机硬盘',
+        'advice': '确认是哪台虚拟机在用，别直接删',
+        'min_size': 200 * 1024 * 1024,
+    },
+    '.iso': {
+        'label': '系统镜像（.iso）',
+        'level': 'C',
+        'what': '光盘镜像，通常是系统安装盘或软件安装盘',
+        'advice': '装完就没用了，但请自己确认是哪一张',
+        'min_size': 100 * 1024 * 1024,
+    },
+    '.msi': {
+        'label': '安装包（.msi）',
+        'level': 'C',
+        'what': '软件安装包，装完通常不再需要',
+        'advice': '删了以后要重装得重新下载；不确定就先留着',
+        'min_size': 100 * 1024 * 1024,
+    },
+    '.safetensors': {
+        'label': '模型权重（.safetensors）',
+        'level': 'C',
+        'what': 'AI 模型权重文件',
+        'advice': '确认这个模型还在用；不用的可以删或搬到别的盘',
+        'min_size': 200 * 1024 * 1024,
+    },
+    '.ckpt': {
+        'label': '模型权重（.ckpt）',
+        'level': 'C',
+        'what': 'AI 训练检查点',
+        'advice': '确认这个模型还在用；不用的可以删或搬到别的盘',
+        'min_size': 200 * 1024 * 1024,
+    },
+    '.pth': {
+        'label': '模型权重（.pth）',
+        'level': 'C',
+        'what': 'PyTorch 模型权重',
+        'advice': '确认这个模型还在用；不用的可以删或搬到别的盘',
+        'min_size': 200 * 1024 * 1024,
+    },
+}
+
+
+# ============================================================
+# 体积计算
+# ============================================================
+def dir_size(path, deadline=None, min_age_days=0):
+    """递归统计目录体积。
+
+    三件事必须做对：
+    - 遇到联接/符号链接就跳过，否则 Docker 目录会让计数翻几倍；
+    - 遇到没权限的目录直接跳过，不抛异常（系统目录经常这样）；
+    - 预算到点就返回已统计的部分，宁可少算也不卡住。
+    """
+    total = 0
+    cutoff = (time.time() - min_age_days * 86400) if min_age_days else None
+    stack = [path]
+    while stack:
+        if _expired(deadline):
+            break
+        cur = stack.pop()
+        try:
+            it = os.scandir(cur)
+        except OSError:
+            continue
+        with it:
+            for entry in it:
+                if _expired(deadline):
+                    break
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if _is_reparse_stat(st):
+                    continue
+                if _is_dir_stat(st):
+                    stack.append(entry.path)
+                else:
+                    if cutoff is None or st.st_mtime < cutoff:
+                        total += st.st_size
+    return total
+
+
+def path_size(path, deadline=None, min_age_days=0):
+    """文件返回自身大小，目录返回递归体积。"""
+    try:
+        if os.path.isfile(path):
+            st = os.stat(path)
+            if min_age_days:
+                cutoff = time.time() - min_age_days * 86400
+                if st.st_mtime >= cutoff:
+                    return 0
+            return st.st_size
+        return dir_size(path, deadline, min_age_days)
+    except OSError:
+        return 0
+
+
+# ============================================================
+# L3：内容特征（判断「有主人还是残骸」）
+# ============================================================
+def _sibling_names(path):
+    parent = os.path.dirname(path)
+    try:
+        with os.scandir(parent) as it:
+            return {e.name for e in it}
+    except OSError:
+        return set()
+
+
+def _has_sibling_ext(path, ext):
+    parent = os.path.dirname(path)
+    try:
+        with os.scandir(parent) as it:
+            for e in it:
+                if e.name.lower().endswith(ext):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _classify_dir(path, name, rule, deadline=None):
+    """给一个命中名字模式的目录出结论；返回 None 表示「不算数」。"""
+    siblings = _sibling_names(path)
+    evidence = [f'目录名匹配 {name}']
+    orphan = False
+
+    marks = rule.get('project_marks')
+    has_marks = bool(marks) and any(m in siblings for m in marks)
+
+    if rule.get('require_marks') and not has_marks:
+        # build / dist 这类通用名，旁边没有工程标记就不认定，避免误伤软件目录
+        return None
+
+    if marks:
+        if has_marks:
+            found = [m for m in marks if m in siblings]
+            evidence.append('同级存在 ' + '、'.join(found))
+        elif rule.get('orphan_note'):
+            orphan = True
+            evidence.append(rule['orphan_note'])
+        else:
+            # 没有孤儿说明的规则不去猜“残骸”，只老实说没找到标记
+            evidence.append('同级未见工程标记文件（可能是别的项目结构）')
+
+    sibling_ext = rule.get('sibling_ext')
+    if sibling_ext:
+        if _has_sibling_ext(path, sibling_ext):
+            evidence.append(f'同级存在 {sibling_ext} 源文件')
+        else:
+            orphan = True
+            evidence.append(rule.get('orphan_note', f'同级没有 {sibling_ext}'))
+
+    try:
+        mtime = os.stat(path).st_mtime
+        evidence.append('最后修改 ' + human_age(time.time() - mtime))
+    except OSError:
+        pass
+
+    size = dir_size(path, deadline)
+    if size <= 0:
+        return None
+
+    advice = rule['advice']
+    if orphan:
+        advice = '看起来是残骸（主人已经不在了），删了基本不影响任何项目；' + advice
+
+    return {
+        'path': path,
+        'name': rule['label'],
+        'size': size,
+        'level': rule['level'],
+        'what': rule['what'],
+        'advice': advice,
+        'evidence': evidence,
+        'orphan': orphan,
+        'source': 'pattern',
+    }
+
+
+# ============================================================
+# 扫描
+# ============================================================
+def _emit(progress, item):
+    if progress is not None:
+        try:
+            progress(item)
+        except Exception:
+            pass
+
+
+def scan_known(deadline=None, progress=None):
+    """L1：按规则表查已知位置。毫秒级，用户先看到的就是这些。"""
+    items = []
+    for rule in KNOWN_RULES:
+        for hint in rule['hints']:
+            if _expired(deadline):
+                return items
+            path = _resolve(hint)
+            if not path or not os.path.exists(path):
+                continue
+            age_days = rule.get('older_than_days', 0)
+            size = path_size(path, deadline, age_days)
+            if size <= 0:
+                continue
+            item = {
+                'path': path,
+                'name': rule['label'],
+                'size': size,
+                'level': rule['level'],
+                'what': rule['what'],
+                'advice': rule['advice'],
+                'evidence': list(rule['evidence']),
+                'orphan': False,
+                'source': 'known',
+            }
+            items.append(item)
+            _emit(progress, item)
+    return items
+
+
+def default_roots():
+    """模式扫描的起点：用户目录。C 盘上的开发垃圾基本都在这儿。"""
+    roots = []
+    profile = known_folder('profile') or os.environ.get('USERPROFILE')
+    if profile and os.path.isdir(profile):
+        roots.append(profile)
+    return roots
+
+
+def scan_tree(roots=None, deadline=None, progress=None,
+              max_depth=DEPTH_LIMIT):
+    """L2 + 大文件：从 roots 往下找「认识的名字」和「特别大的文件」。
+
+    两条关键规则：
+    - 命中模式后**立刻停止深入**，否则光一个 node_modules 就能扫到天亮；
+    - 联接/符号链接一律不跟，避免 Docker、OneDrive 把计数翻倍。
+    """
+    if roots is None:
+        roots = default_roots()
+    items = []
+    big_files = []
+    stack = [(r, 0) for r in roots if r and os.path.isdir(r)]
+    while stack:
+        if _expired(deadline):
+            break
+        cur, depth = stack.pop()
+        try:
+            it = os.scandir(cur)
+        except OSError:
+            continue
+        with it:
+            for entry in it:
+                if _expired(deadline):
+                    break
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    name = entry.name
+                    lower = name.lower()
+                except OSError:
+                    continue
+                if _is_reparse_stat(st):
+                    continue
+
+                if _is_dir_stat(st):
+                    rule = PATTERN_RULES.get(lower)
+                    if rule is not None:
+                        try:
+                            item = _classify_dir(entry.path, name, rule,
+                                                 deadline)
+                        except Exception:
+                            item = None
+                        if item:
+                            items.append(item)
+                            _emit(progress, item)
+                        continue        # 命中即止，别再往里走
+                    if lower in _PRUNE_DIRS:
+                        continue
+                    if depth < max_depth:
+                        stack.append((entry.path, depth + 1))
+                else:
+                    ext = os.path.splitext(lower)[1]
+                    rule = EXT_RULES.get(ext)
+                    if rule is not None:
+                        if st.st_size >= rule.get('min_size', 0):
+                            item = {
+                                'path': entry.path,
+                                'name': rule['label'],
+                                'size': st.st_size,
+                                'level': rule['level'],
+                                'what': rule['what'],
+                                'advice': rule['advice'],
+                                'evidence': [f'文件后缀匹配 {ext}'],
+                                'orphan': False,
+                                'source': 'pattern',
+                            }
+                            items.append(item)
+                            _emit(progress, item)
+                    elif st.st_size >= BIG_FILE_THRESHOLD:
+                        big_files.append({
+                            'path': entry.path,
+                            'name': name,
+                            'size': st.st_size,
+                            'level': 'C',
+                            'what': '一个大文件',
+                            'advice': '只报告位置和大小，要不要留由你自己判断',
+                            'evidence': [
+                                f'单个文件 {format_size(st.st_size)}',
+                                '最后修改 '
+                                + human_age(time.time() - st.st_mtime),
+                            ],
+                            'orphan': False,
+                            'source': 'bigfile',
+                        })
+    big_files.sort(key=lambda x: x['size'], reverse=True)
+    for item in big_files[:BIG_FILE_LIMIT]:
+        items.append(item)
+        _emit(progress, item)
+    return items
+
+
+# ============================================================
+# 汇总
+# ============================================================
+def disk_usage(root='C:/'):
+    """返回 (总容量, 已用, 剩余)；失败返回 None。"""
+    try:
+        usage = shutil.disk_usage(root)
+        return usage.total, usage.used, usage.free
+    except OSError:
+        return None
+
+
+def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET):
+    """跑一次完整体检（已知位置 → 模式 → 大文件），返回汇总。
+
+    progress(item) 每发现一项就回调一次，界面据此渐进渲染，
+    不用等全部扫完才显示东西。
+    """
+    deadline = time.monotonic() + budget
+    items = []
+    items.extend(scan_known(deadline, progress))
+    items.extend(scan_tree(None, deadline, progress))
+
+    items.sort(key=lambda x: x['size'], reverse=True)
+    usage = disk_usage(root)
+    by_level = {'A': 0, 'B': 0, 'C': 0}
+    for it in items:
+        by_level[it['level']] = by_level.get(it['level'], 0) + it['size']
+    return {
+        'root': root,
+        'total': usage[0] if usage else None,
+        'used': usage[1] if usage else None,
+        'free': usage[2] if usage else None,
+        'items': items,
+        'level_bytes': by_level,
+        'truncated': _expired(deadline),
+    }
+
+
+def summary_line(result):
+    """一行人话总结，给标题栏用。"""
+    if not result:
+        return '体检失败'
+    parts = []
+    for level in ('A', 'B'):
+        size = result['level_bytes'].get(level, 0)
+        if size > 0:
+            parts.append(f'{level}级 {format_size(size)}')
+    if result.get('free') is not None:
+        parts.append(f'剩余 {format_size(result["free"])}')
+    return ' · '.join(parts) if parts else '没有发现明显的占用大户'
+
+
+# ============================================================
+# 命令行自测（不启界面）：python -m disk_audit
+# ============================================================
+if __name__ == '__main__':
+    result = audit()
+    print(summary_line(result))
+    for item in result['items']:
+        print(f'[{item["level"]}] {format_size(item["size"]):>10}  '
+              f'{item["name"]}')
+        print(f'        {item["path"]}')

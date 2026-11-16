@@ -35,9 +35,11 @@ keyboard_pet/
 │   ├── heatmap.py       # 键盘热力图窗口
 │   ├── table.py         # 历史表格（全部历史，倒序）
 │   ├── app_stats.py     # 各软件分布（今天=横向条形 / 近 7 天=折线）
+│   ├── credit_ui.py     # 积分台账窗口（今日使用 / 累计使用 + 近 14 天柱状图）
 │   ├── schedule.py      # 日程表（独立窗口 + 头顶角标）
 │   ├── vault_ui.py      # 琥珀（密码存储：搜索 + 模糊匹配 + 点击解密 + 自动清屏）
 │   ├── translate_ui.py  # 翻译（热键快译 + 输入窗口 + 玄墨译文卡片）
+│   ├── disk_ui.py       # C 盘体检窗口（只读：列表 + 判定依据 + 送你去资源管理器）
 │   └── app.py           # PetApp 主类：窗口 / 图标 / 拖拽 / 右键菜单
 │
 ├── tests/               # pytest 回归用例（琥珀加解密/模糊匹配、天气解析与循环、应用统计、翻译方向/缓存/错误兜底、跨天滚动、归属对账、7 天聚合窗口）
@@ -90,12 +92,14 @@ keyboard_pet/
 | **pet_ui/heatmap.py** | 热力图 | 26 键实时热度、环形扩散特效、HOT KEY 统计 |
 | **pet_ui/table.py** | 历史表格 | `ttk.Treeview` 三列（日期/次数/MVP 键）、隔行变色；全部历史按日期倒序（最近的排最前） |
 | **pet_ui/app_stats.py** | 各软件分布 | 顶层切换「今天 / 近 7 天」，两个视图都可切「次数 / 时长」；今天为横向条形（Top5、默认只显相对长度、点击展开当前指标的具体值）；近 7 天为折线（Top3）；Pillow 2x 超采样渲染（Canvas 手绘无抗锯齿会发毛） |
+| **pet_ui/credit_ui.py** | 积分台账 | 右键「积分台账」打开；两个数（今日使用 / 累计使用）+ 近 14 天柱状图，今天那根深色，悬停出数值卡片；点击卡片刷新；纯本地，不联网不调 AI |
 | **pet_ui/schedule.py** | 日程表 | 独立日程窗口（卡片+勾选+进度条，第三列完整汉字日期时间）；头顶角标（临近截止变红） |
 | **pet_ui/vault_ui.py** | 琥珀界面 | 搜索窗口（**输入关键词才检索**、默认不铺条目名）、模糊匹配列表、双击/按钮解密显示、明文自动清屏、新增/编辑（密码留空即不改，密码框有小眼睛） |
 | **pet_ui/translate_ui.py** | 翻译界面 | `Ctrl+Alt+T` 正则热键读剪贴板；后台线程请求 + 令牌防串号；玄墨译文卡片（跟随桌宠、Esc/✕ 关闭）；右键手打窗口（Enter 翻译 / Shift+Enter 换行） |
+| **pet_ui/disk_ui.py** | C 盘体检界面 | 只读窗口：表格（项目/大小/等级/这是什么）+ 选中看判定依据 + 「在资源管理器打开」；扫描在后台线程，队列回主线程渐进渲染；**不提供删除按钮** |
 | **pet_ui/theme.py** | 常量 | 配色（含玄墨 `INK_*`，琥珀与翻译共用）、DPI 与动画参数集中管理 |
 
-> 拆分后各模块通过 Mixin 混入 `PetApp`（`AnimationMixin` / `PopupMixin` / `HeatmapMixin` / `TableMixin` / `ScheduleMixin` / `VaultMixin` / `TranslateMixin`），
+> 拆分后各模块通过 Mixin 混入 `PetApp`（`AnimationMixin` / `PopupMixin` / `HeatmapMixin` / `TableMixin` / `ScheduleMixin` / `VaultMixin` / `TranslateMixin` / `CreditMixin`），
 > `main.py` 的 `from pet_ui import PetApp` 无需任何改动，UI 行为与拆分前完全一致。
 
 ## 三、数据模型
@@ -266,6 +270,7 @@ python main.py
 | 右键 → 琥珀 | 打开琥珀搜索窗口（**输入名字才检索**，模糊匹配 + 点击解密显示；支持新增/编辑/删除） |
 | 右键 → 翻译 | 打开翻译输入窗口（**中英互译，自动判方向**），Enter 翻译 / Shift+Enter 换行 |
 | `Ctrl+Alt+T` | 复制任意文本后按下：**直译剪贴板**，译文卡片飘在桌宠头顶；剪贴板没文字则退化为打开输入窗口 |
+| 右键 → C 盘体检 | 打开**只读**体检窗口：列出 C 盘占用大户（A 随时可删 / B 删了要重建 / C 自己判断），选中可看判定依据并跳转资源管理器；**不删不移** |
 | 右键 → 一键最小化 | 最小化所有可见窗口回到桌面（不关闭） |
 | 右键 → 开机自启动 | 切换开关；勾选 = 开机自动常驻 |
 | 右键 → 退出 | 退出程序（自动落库） |

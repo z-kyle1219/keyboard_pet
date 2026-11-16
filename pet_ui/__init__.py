@@ -15,6 +15,7 @@
     checkbox.py    自绘圆形勾选框（日程表用）
     schedule.py    日程表（独立窗口 + 头顶角标）
     minimize.py    一键最小化（EnumWindows + SW_MINIMIZE）
+    disk_ui.py     C 盘体检（只读：识别大块占用 + 报路径，不删不动）
     vault_ui.py    琥珀（密码存储：搜索 + 解密显示）
     translate_ui.py 翻译（热键快译 + 输入窗口 + 玄墨译文卡片）
     app.py         PetApp 主类（窗口 / 图标 / 拖拽 / 菜单）

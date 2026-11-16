@@ -82,6 +82,12 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
         self._weather_state = None  # 由 main.py 注入的 WeatherState
         # ---------- 关机提醒 ----------
         self._shutdown_win = None   # 关机提醒气泡（点「知道啦」才退出）
+        # ---------- C 盘体检（只读）----------
+        self._disk_win = None       # 体检窗口（防叠加）
+        self._disk_tree = None      # 结果表格
+        self._disk_items = []       # 当前结果（与 iid 下标一一对应）
+        self._disk_seen = set()     # 路径去重
+        self._disk_queue = None     # 后台扫描 → 主线程的队列
         # ---------- 琥珀（密码存储）----------
         self._vault_win = None      # 琥珀搜索窗口
         self._reveal_win = None     # 密码明文显示气泡（自动清屏）
@@ -279,11 +285,15 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
         menu.add_separator()
         menu.add_command(label='各软件分布', command=self._show_app_stats)
         menu.add_separator()
+        menu.add_command(label='积分台账', command=self._show_credit)
+        menu.add_separator()
         menu.add_command(label='键盘热力图', command=self._show_heatmap)
         menu.add_separator()
         menu.add_command(label='琥珀', command=self._show_vault)
         menu.add_separator()
         menu.add_command(label='翻译', command=self._show_translate)
+        menu.add_separator()
+        menu.add_command(label='C 盘体检', command=self._show_disk_audit)
         menu.add_separator()
         menu.add_command(label='一键最小化', command=self._minimize_all)
         menu.add_separator()
