@@ -22,7 +22,6 @@ keyboard_pet/
 ├── app_usage.py         # 按应用统计（敲键次数 + 前台停留秒数 + 跨天归档）
 ├── app_aliases.py       # exe → 友好名 + 分类 的映射（读 app_aliases.json）
 ├── stats_export.py      # 稳定 JSON 出口（app_stats.json，供 AI 读取）
-├── credit_stats.py      # 积分台账数据层（只读 WorkBuddy 本地库 → 每日/累计积分）
 ├── scheduler.py         # 后台线程：24:00 跨天刷新 + 周期落库 + JSON 导出
 ├── translate.py         # 翻译（百度翻译 API：方向判断 + 内存 LRU 缓存，纯逻辑）
 ├── disk_audit.py        # C 盘只读体检（三层识别 + 规则表；只统计，不删不移）
@@ -35,7 +34,6 @@ keyboard_pet/
 │   ├── heatmap.py       # 键盘热力图窗口
 │   ├── table.py         # 历史表格（全部历史，倒序）
 │   ├── app_stats.py     # 各软件分布（今天=横向条形 / 近 7 天=折线）
-│   ├── credit_ui.py     # 积分台账窗口（今日使用 / 累计使用 + 近 14 天柱状图）
 │   ├── schedule.py      # 日程表（独立窗口 + 头顶角标）
 │   ├── vault_ui.py      # 琥珀（密码存储：搜索 + 模糊匹配 + 点击解密 + 自动清屏）
 │   ├── translate_ui.py  # 翻译（热键快译 + 输入窗口 + 玄墨译文卡片）
@@ -84,7 +82,6 @@ keyboard_pet/
 | **app_usage.py** | 按应用统计 | 内存计数 + 每秒采样前台窗口累计秒数；跨天归档；线程安全 |
 | **app_aliases.py** | 别名表 | `app_aliases.json` 映射 exe → 友好名 + 分类（dev/terminal/browse/chat/work/media/other）；未命中兜底 other |
 | **stats_export.py** | JSON 出口 | 生成结构固定的 `app_stats.json`（今天 + 近 7 天，含 count/seconds/占比），AI 可直接读 |
-| **credit_stats.py** | 积分台账数据 | 只读 `%USERPROFILE%\.workbuddy\workbuddy.db`（先拷 db+wal 到临时目录再打开，不碰原文件）；`session_usage.credit_json` 求和得会话积分；读不到库时退回台账 CSV；20s 缓存；**永不抛异常** |
 | **pet_ui/app.py** | 界面主类 | 透明漂浮窗（人物轮廓+阴影）、拖拽拎起、右键菜单、帧预生成 |
 | **pet_ui/renderer.py** | 图像渲染 | `_prepare_pet` / `_make_shadow` / `_compose_frame` / `frame_to_photo` / 占位图 |
 | **pet_ui/animations.py** | 动画 | 呼吸循环、点击挤压回弹、拖拽拎起状态机 |
@@ -92,14 +89,13 @@ keyboard_pet/
 | **pet_ui/heatmap.py** | 热力图 | 26 键实时热度、环形扩散特效、HOT KEY 统计 |
 | **pet_ui/table.py** | 历史表格 | `ttk.Treeview` 三列（日期/次数/MVP 键）、隔行变色；全部历史按日期倒序（最近的排最前） |
 | **pet_ui/app_stats.py** | 各软件分布 | 顶层切换「今天 / 近 7 天」，两个视图都可切「次数 / 时长」；今天为横向条形（Top5、默认只显相对长度、点击展开当前指标的具体值）；近 7 天为折线（Top3）；Pillow 2x 超采样渲染（Canvas 手绘无抗锯齿会发毛） |
-| **pet_ui/credit_ui.py** | 积分台账 | 右键「积分台账」打开；两个数（今日使用 / 累计使用）+ 近 14 天柱状图，今天那根深色，悬停出数值卡片；点击卡片刷新；纯本地，不联网不调 AI |
 | **pet_ui/schedule.py** | 日程表 | 独立日程窗口（卡片+勾选+进度条，第三列完整汉字日期时间）；头顶角标（临近截止变红） |
 | **pet_ui/vault_ui.py** | 琥珀界面 | 搜索窗口（**输入关键词才检索**、默认不铺条目名）、模糊匹配列表、双击/按钮解密显示、明文自动清屏、新增/编辑（密码留空即不改，密码框有小眼睛） |
 | **pet_ui/translate_ui.py** | 翻译界面 | `Ctrl+Alt+T` 正则热键读剪贴板；后台线程请求 + 令牌防串号；玄墨译文卡片（跟随桌宠、Esc/✕ 关闭）；右键手打窗口（Enter 翻译 / Shift+Enter 换行） |
 | **pet_ui/disk_ui.py** | C 盘体检界面 | 只读窗口：表格（项目/大小/等级/这是什么）+ 选中看判定依据 + 「在资源管理器打开」；扫描在后台线程，队列回主线程渐进渲染；**不提供删除按钮** |
 | **pet_ui/theme.py** | 常量 | 配色（含玄墨 `INK_*`，琥珀与翻译共用）、DPI 与动画参数集中管理 |
 
-> 拆分后各模块通过 Mixin 混入 `PetApp`（`AnimationMixin` / `PopupMixin` / `HeatmapMixin` / `TableMixin` / `ScheduleMixin` / `VaultMixin` / `TranslateMixin` / `CreditMixin`），
+> 拆分后各模块通过 Mixin 混入 `PetApp`（`AnimationMixin` / `PopupMixin` / `HeatmapMixin` / `TableMixin` / `ScheduleMixin` / `VaultMixin` / `TranslateMixin`），
 > `main.py` 的 `from pet_ui import PetApp` 无需任何改动，UI 行为与拆分前完全一致。
 
 ## 三、数据模型
