@@ -8,7 +8,6 @@
 - PopupMixin      气泡卡片 / MVP 徽章 / 冠军登场特效
 - HeatmapMixin    键盘热力图
 - TableMixin      历史表格
-- AppStatsMixin   各软件分布（今天条形 / 近 7 天折线）
 - MinimizeMixin   一键最小化
 - DiskMixin       C 盘体检（只读：识别 + 报路径，不删不动）
 - VaultMixin      琥珀（密码存储：搜索 + 解密显示）
@@ -24,7 +23,6 @@ import autostart
 import config
 from logger import logger
 from pet_ui.animations import AnimationMixin
-from pet_ui.app_stats import AppStatsMixin
 from pet_ui.disk_ui import DiskMixin
 from pet_ui.heatmap import HeatmapMixin
 from pet_ui.minimize import MinimizeMixin
@@ -44,13 +42,11 @@ from pet_ui.theme import TRANSPARENT, TEXT_DARK
 
 
 class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
-              AppStatsMixin, ScheduleMixin, WeatherMixin,
+              ScheduleMixin, WeatherMixin,
               MinimizeMixin, DiskMixin, VaultMixin, TranslateMixin):
-    def __init__(self, root, manager, app_tracker=None):
+    def __init__(self, root, manager):
         self.root = root
         self.manager = manager
-        # 按应用统计（可能为 None：只影响「各软件分布」菜单）
-        self.app_tracker = app_tracker
         self._press_origin = None
         self._moved = False
         self._icon = None
@@ -280,8 +276,6 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
                        bg='white', fg=TEXT_DARK,
                        activebackground='#1f1f1f', activeforeground='white')
         menu.add_command(label='历史所有', command=self._show_table)
-        menu.add_separator()
-        menu.add_command(label='各软件分布', command=self._show_app_stats)
         menu.add_separator()
         menu.add_command(label='键盘热力图', command=self._show_heatmap)
         menu.add_separator()
