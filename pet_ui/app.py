@@ -2,7 +2,7 @@
 
 拆分说明（2026-10-18）：
 本模块只保留「核心窗口与交互」——透明漂浮窗、图标加载与帧预生成、
-拖拽/单击/右键菜单、自启动开关。
+拖拽/单击/右键菜单。
 其余职责由 Mixin 拆分到独立文件，通过多重继承组合：
 - AnimationMixin  呼吸 / 挤压 / 拎起动画
 - PopupMixin      气泡卡片 / MVP 徽章 / 冠军登场特效
@@ -19,7 +19,6 @@ import tkinter as tk
 
 from PIL import Image
 
-import autostart
 import config
 from logger import logger
 from pet_ui.animations import AnimationMixin
@@ -55,8 +54,6 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
         self._active_popup_canvas = None
         self._popup_offset = (0, 0)
         self._popup_after_ids = []
-        # 开机自启动当前状态
-        self._autostart_var = tk.BooleanVar(value=autostart.is_enabled())
         # ---------- 动画状态 ----------
         self._frame_w = None        # 帧画布宽度
         self._frame_h = None        # 帧画布高度
@@ -287,21 +284,6 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
         menu.add_separator()
         menu.add_command(label='一键最小化', command=self._minimize_all)
         menu.add_separator()
-        # 开机自启动开关（勾选表示已开启）
-        menu.add_checkbutton(
-            label='开机自启动',
-            onvalue=True, offvalue=False,
-            variable=self._autostart_var,
-            command=self._toggle_autostart,
-        )
-        menu.add_separator()
         menu.add_command(label='退出', command=self._shutdown_prompt)
         menu.tk_popup(e.x_root, e.y_root)
 
-    def _toggle_autostart(self):
-        """切换开机自启动状态。"""
-        enabled = autostart.toggle()
-        # 让 checkbutton 状态与真实结果保持一致
-        self._autostart_var.set(enabled)
-        msg = '开机自启动已开启' if enabled else '开机自启动已关闭'
-        self._toast(msg)

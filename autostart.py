@@ -3,6 +3,9 @@
 原理：把 KeyboardPet.vbs 写入「启动」文件夹，用 pythonw.exe（无控制台窗口）
 静默启动 main.py；取消自启动则删除该 vbs。
 
+策略：**默认开机自启动**。程序每次启动调用 `ensure_enabled()` 把启动项
+校正到当前环境（幂等，内容一致时不重写），右键菜单不再提供开关。
+
 相比注册表 Run 键，启动文件夹方案更直观、易排查，且同样在用户登录时自动运行。
 
 设计要点：
@@ -63,6 +66,31 @@ def _launcher_content():
 def is_enabled():
     """查询是否已启用开机自启动。"""
     return os.path.exists(LAUNCHER_PATH)
+
+
+def ensure_enabled():
+    """保证开机自启动处于开启状态（默认策略，幂等）。
+
+    启动项内容绑定当前解释器与项目路径：若已存在但与当前环境不一致
+    （例如换了 .venv 或挪了项目目录），重写一遍，避免旧启动器指向失效路径。
+    写入失败返回 False，由调用方决定如何记录，不影响主流程。
+    """
+    target = _launcher_content()
+    try:
+        if os.path.exists(LAUNCHER_PATH):
+            try:
+                with open(LAUNCHER_PATH, 'r', encoding='ascii', errors='ignore') as f:
+                    existing = f.read()
+            except Exception:
+                existing = None
+            if existing == target:
+                return True
+        os.makedirs(STARTUP_DIR, exist_ok=True)
+        with open(LAUNCHER_PATH, 'w', encoding='ascii', newline='') as f:
+            f.write(target)
+    except Exception:
+        return False
+    return True
 
 
 def enable():

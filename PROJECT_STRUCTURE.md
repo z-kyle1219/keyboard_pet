@@ -8,7 +8,7 @@
 keyboard_pet/
 │
 ├── main.py              # 程序入口：启动键盘监听 + 桌宠窗口 + 后台线程（含异常兜底）
-├── autostart.py         # 开机自启动（启动文件夹 + VBS 静默启动器）
+├── autostart.py         # 开机自启动（默认开启；启动文件夹 + VBS 静默启动器）
 ├── logger.py            # 运行日志（写入 pet.log，避免异常无声消失）
 ├── config.py            # 配置与路径（find_icon 自动扫描 assets/ 图标）
 ├── db.py                # SQLite 数据层（daily_stats 按天聚合 + daily_key_stats 按键明细）
@@ -58,7 +58,7 @@ keyboard_pet/
 | 文件 | 职责 | 关键点 |
 |------|------|--------|
 | **main.py** | 程序入口 | 串起监听、窗口、后台线程；全局 try/except 兜底 + 退出前落库 |
-| **autostart.py** | 开机自启动 | 「启动」文件夹写入 `KeyboardPet.vbs`，用 pythonw 无窗口启动 main.py；开启/关闭 |
+| **autostart.py** | 开机自启动 | **默认开启、无 UI 开关**；`ensure_enabled()` 每次启动幂等校正「启动」文件夹里的 `KeyboardPet.vbs`（内容绑定当前解释器/项目路径，不一致才重写），用 pythonw 无窗口启动 main.py |
 | **logger.py** | 日志 | 写入 `pet.log`（UTF-8）；配合各模块排查运行时问题 |
 | **config.py** | 路径与资源发现 | `find_icon()` 优先扫描 `assets/` 里带透明通道的 PNG（回退任意图片）；无配置文件，换图只需替换 `assets/` 图片 |
 | **db.py** | 数据存取 | `daily_stats` 按天聚合 + `daily_key_stats` 按键明细；提供 `get_daily_mvp` 冠军键查询 |
@@ -231,7 +231,6 @@ python main.py
 | `Ctrl+Alt+T` | 复制任意文本后按下：**直译剪贴板**，译文卡片飘在桌宠头顶；剪贴板没文字则退化为打开输入窗口 |
 | 右键 → C 盘体检 | 打开**只读**体检窗口：列出 C 盘占用大户（A 随时可删 / B 删了要重建 / C 自己判断），选中可看判定依据并跳转资源管理器；**不删不移** |
 | 右键 → 一键最小化 | 最小化所有可见窗口回到桌面（不关闭） |
-| 右键 → 开机自启动 | 切换开关；勾选 = 开机自动常驻 |
 | 右键 → 退出 | 退出程序（自动落库） |
 
 > 历史查看统一使用 `ttk.Treeview` 表格呈现，带「日期」「次数」「MVP 键」三列表头及纵向/横向滚动条。
@@ -248,7 +247,7 @@ python main.py
 ## 八、UI 设计（已优化）
 
 1. **DPI 感知**：`main.py` 在创建窗口前开启 `SetProcessDpiAwareness(2)`（per-monitor），解决高分屏下 `tkinter` 文字模糊成像素块的问题。
-2. **时尚气泡**：左键点击、自启动提示改用 `_popup()`，绘制圆角卡片（`rounded_rectangle`）+ 水母粉描边 + 顶部色条 + 渐入渐淡动画。
+2. **时尚气泡**：左键点击改用 `_popup()`，绘制圆角卡片（`rounded_rectangle`）+ 水母粉描边 + 顶部色条 + 渐入渐淡动画。
 3. **气泡跟随**：拖拽图标时，已显示的悬浮气泡通过 `_on_motion` 同步重定位，不再留在原地（`_active_popup` + `_popup_offset`）。
 4. **历史表格美化**：`_show_table` 用粉色头部卡片 + `ttk.Style`（行高 32、隔行变色、清晰微软雅黑 UI 字体），并 try/except 兜底样式失败。
 5. **菜单字体**：右键菜单用 `Microsoft YaHei UI` 和主色高亮，更清晰时尚。

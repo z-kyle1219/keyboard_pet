@@ -9,6 +9,7 @@ import sys
 import threading
 import tkinter as tk
 
+import autostart
 from tracker import CountManager
 from listener import KeyListener
 from pet_ui import PetApp
@@ -32,6 +33,13 @@ def _enable_dpi_awareness():
 
 def main():
     _enable_dpi_awareness()
+
+    # 默认开机自启动：每次启动把启动项校正到当前环境（幂等，失败不影响运行）
+    try:
+        if not autostart.ensure_enabled():
+            logger.warning('开机自启动写入失败（不影响本次运行）')
+    except Exception:
+        logger.exception('开机自启动启用失败（不影响本次运行）')
 
     manager = CountManager()
     key_listener = KeyListener(manager)

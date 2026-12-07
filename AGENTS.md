@@ -22,6 +22,7 @@ listener.py（pynput 全局键盘监听，仅键盘）
   ↳ vault_crypto.py（Windows DPAPI 加解密）+ vault_search.py（模糊匹配，纯函数）
 scheduler.py（后台线程：24:00 跨天刷新 + 每 20s 落库）
 translate.py（翻译：百度翻译 API，纯逻辑 + 内存缓存，不落库）
+autostart.py（开机自启动：默认开启，ensure_enabled() 幂等校正启动项 VBS）
 pet_ui/（界面包，各模块通过 Mixin 混入 PetApp）
 main.py（入口，全局 try/except 兜底，退出前落库）
 ```
@@ -35,6 +36,7 @@ main.py（入口，全局 try/except 兜底，退出前落库）
 - **待办规则**：勾掉留一天（`done=1` 写入 `done_at`，当天显示次日隐藏）；未完成项自然顺延下一天；`due_at` 单字段既做排序又经 `format_due()` 转汉字展示。
 - **落库容错**：`persist()` / 跨天归档都用 try/except 包住，写库失败只记日志，不拖垮程序。
 - **琥珀（密码存储）口径**：密码**永不存明文**——`vault_crypto.encrypt()`（Windows DPAPI）加密后才写 `vault_accounts`；明文只在内存短暂存在，不写日志、不进异常消息。模糊匹配在 `vault_search.py`（归一化 + 加权打分），不要改成 SQL 精确查询。UI 为搜索驱动：**空词不铺列表**。
+- **自启动口径**：**默认开机自启动，无 UI 开关**。`main()` 启动时调 `autostart.ensure_enabled()`（幂等：启动项内容绑定当前解释器/项目路径，不一致才重写），失败只记 warning 不拖垮启动。右键菜单不要再加自启动勾选项。启动项是「启动」文件夹里的 `KeyboardPet.vbs`（纯 ASCII，用 pythonw 静默跑）。
 - **图标来源**：唯一真相是 `assets/`。`config.PET_ICON` 在导入时由 `find_icon()` 自动发现（优先带透明通道的 PNG）。换图只需替换 `assets/` 里的图片并重启，无配置文件、无运行时图标路径。
 - **翻译口径**：中英互译走百度翻译 API，密钥在 `.env`（`BAIDU_APPID` / `BAIDU_KEY`），不进代码。**翻译内容不落库、不写历史、不写日志**——查完即散。请求必须放后台线程（`root.after(0, ...)` 回主线程），绝不能在 UI 线程阻塞。
 
