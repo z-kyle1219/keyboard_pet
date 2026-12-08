@@ -41,7 +41,9 @@ def _launcher_content():
     pythonw = _pythonw()
     main_py = os.path.join(PROJECT_ROOT, 'main.py')
     log_path = LOG_PATH
-    cmd = '"{}" "{}"'.format(pythonw, main_py)
+    # VBScript 字符串里的双引号要写成两个双引号；外层再包一层，
+    # 生成 shell.Run """...pythonw.exe"" ""...main.py""", 0, False
+    cmd = '"""{}"" ""{}"""'.format(pythonw, main_py)
     lines = [
         "' KeyboardPet - silent boot launcher (ASCII only)",
         'Option Explicit',
@@ -56,7 +58,7 @@ def _launcher_content():
         '    logFile.Close',
         'End If',
         'On Error GoTo 0',
-        'shell.Run "' + cmd + '", 0, False',
+        'shell.Run ' + cmd + ', 0, False',
         'Set shell = Nothing',
         'Set fso = Nothing',
     ]
@@ -79,7 +81,10 @@ def ensure_enabled():
     try:
         if os.path.exists(LAUNCHER_PATH):
             try:
-                with open(LAUNCHER_PATH, 'r', encoding='ascii', errors='ignore') as f:
+                # newline='' 保留 CRLF，否则文本模式会把 \r\n 转成 \n，
+                # 与 _launcher_content() 的 \r\n 永远不相等，每次启动都重写
+                with open(LAUNCHER_PATH, 'r', encoding='ascii', errors='ignore',
+                          newline='') as f:
                     existing = f.read()
             except Exception:
                 existing = None
