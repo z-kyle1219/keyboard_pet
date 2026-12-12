@@ -186,6 +186,32 @@ def test_scan_known_keeps_same_drive_items(tmp_path, monkeypatch):
     assert off_drive == []
 
 
+# ---------------------------------------------------------------- 盘根大块头
+def test_scan_root_big_reports_system_files(tmp_path):
+    _touch(tmp_path / 'hiberfil.sys', 4096)
+    _touch(tmp_path / 'pagefile.sys', 2048)
+    items = disk_audit.scan_root_big(root=str(tmp_path))
+
+    by_name = {i['path'].rsplit(os.sep, 1)[-1]: i for i in items}
+    assert set(by_name) == {'hiberfil.sys', 'pagefile.sys'}
+    for item in items:
+        assert item['level'] == 'D'
+        assert item['source'] == 'rootfile'
+        assert item['advice'] and item['evidence']
+
+
+def test_scan_root_big_skips_absent_files(tmp_path):
+    # 没建 swapfile.sys —— 不该凭空出现一条
+    assert disk_audit.scan_root_big(root=str(tmp_path)) == []
+
+
+def test_root_system_files_shape():
+    for name, rule in disk_audit.ROOT_SYSTEM_FILES.items():
+        assert rule['level'] == 'D', f'{name} 属于「不能删」档'
+        assert rule['label'] and rule['what'] and rule['advice']
+        assert rule['evidence']
+
+
 # ---------------------------------------------------------------- 汇总
 def test_summary_line_mentions_levels_and_free():
     result = {

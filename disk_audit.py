@@ -307,6 +307,37 @@ KNOWN_RULES = [
     },
 ]
 
+# 根目录的系统大块头。
+# 这三样常年是 C 盘最大的单块（内存越大、它们越大），却都「不能删、只能搬
+# 或关」，所以单独成一组给 D 级；也和模式扫描分开——它们躺在盘根，
+# 从用户目录出发的遍历永远扫不到，不单列就等于不存在。
+ROOT_SYSTEM_FILES = {
+    'hiberfil.sys': {
+        'label': '休眠文件（hiberfil.sys）',
+        'level': 'D',
+        'what': '休眠镜像：把当前内存整份存到硬盘，供「休眠」和「快速启动」使用',
+        'advice': '不能直接删。不用休眠就关掉它——管理员终端执行 '
+                  'powercfg /h off，这块空间立刻归还；哪天要用再 powercfg /h on',
+        'evidence': ['位于系统盘根的休眠镜像文件',
+                     '体积通常等于内存的 40%~75%'],
+    },
+    'pagefile.sys': {
+        'label': '虚拟内存页面文件（pagefile.sys）',
+        'level': 'D',
+        'what': '内存不够时系统用来顶替的磁盘空间，几乎所有程序都依赖它',
+        'advice': '不能删。嫌它占地方可以在「系统属性 → 高级 → 性能 → '
+                  '虚拟内存」里迁到别的盘，或按内存大小调小上限',
+        'evidence': ['位于系统盘根的页面文件', '大小由系统按内存自动管理'],
+    },
+    'swapfile.sys': {
+        'label': '应用交换文件（swapfile.sys）',
+        'level': 'D',
+        'what': '给应用商店类程序用的交换文件，由系统自己管',
+        'advice': '几十 MB 量级，不用管；删不掉，也不该删',
+        'evidence': ['位于系统盘根的应用交换文件'],
+    },
+}
+
 # 名字模式：这些目录名在任何一台电脑上都一样，所以可以放心写死
 PATTERN_RULES = {
     'node_modules': {
@@ -641,6 +672,41 @@ def scan_known(deadline=None, progress=None, root='C:/'):
     return items, off_drive
 
 
+def scan_root_big(deadline=None, progress=None, root='C:/'):
+    """盘根那三个系统大块头（休眠 / 页面文件 / 应用交换）。
+
+    单独成组的原因有两层：一是它们在盘根，从用户目录出发的模式扫描永远
+    走不到；二是它们「不能删、只能搬或关」，混进 A/B 级会误导用户去删。
+    量不到（无权限或文件不存在）就跳过——没有休眠文件本身就是正常状态。
+    """
+    items = []
+    for name, rule in ROOT_SYSTEM_FILES.items():
+        if _expired(deadline):
+            break
+        path = os.path.join(root, name)
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        size = st.st_size
+        if size <= 0:
+            continue
+        item = {
+            'path': path,
+            'name': rule['label'],
+            'size': size,
+            'level': rule['level'],
+            'what': rule['what'],
+            'advice': rule['advice'],
+            'evidence': list(rule['evidence']),
+            'orphan': False,
+            'source': 'rootfile',
+        }
+        items.append(item)
+        _emit(progress, item)
+    return items
+
+
 def default_roots():
     """模式扫描的起点：用户目录。C 盘上的开发垃圾基本都在这儿。"""
     roots = []
@@ -763,11 +829,12 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET):
     items = []
     known_items, off_drive = scan_known(deadline, progress, root)
     items.extend(known_items)
+    items.extend(scan_root_big(deadline, progress, root))
     items.extend(scan_tree(None, deadline, progress))
 
     items.sort(key=lambda x: (x['size'] or 0), reverse=True)
     usage = disk_usage(root)
-    by_level = {'A': 0, 'B': 0, 'C': 0}
+    by_level = {'A': 0, 'B': 0, 'C': 0, 'D': 0}
     for it in items:
         by_level[it['level']] = (by_level.get(it['level'], 0)
                                  + (it['size'] or 0))
@@ -788,7 +855,7 @@ def summary_line(result):
     if not result:
         return '体检失败'
     parts = []
-    for level in ('A', 'B'):
+    for level in ('A', 'B', 'D'):
         size = result['level_bytes'].get(level, 0)
         if size > 0:
             parts.append(f'{level}级 {format_size(size)}')
