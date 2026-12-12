@@ -27,7 +27,8 @@ import uuid
 from ctypes import wintypes
 
 # ---------- 扫描参数 ----------
-DEFAULT_BUDGET = 20.0              # 整体扫描预算（秒）
+DEFAULT_BUDGET = 40.0              # 整体扫描预算（秒）
+ITEM_BUDGET = 15.0                # 单项计量上限：uv/Docker 这类目录能吃掉几十秒
 DEPTH_LIMIT = 5                    # 模式扫描最大深度
 BIG_FILE_THRESHOLD = 500 * 1024 * 1024   # 大文件门槛（500MB）
 BIG_FILE_LIMIT = 30                # 大文件最多列几项
@@ -221,6 +222,38 @@ def _resolve(hint):
 #   B 删了要重建 —— 能删，但要等它重新下载/编译一会儿
 #   C 你自己判断 —— 我们只报告位置和大小，不下结论
 KNOWN_RULES = [
+    # ---- AppData 常驻大户：排在最前，先量最费时的 ----
+    # AppData 是 C 盘最集中的大户堆（实测单 uv 一家就能到 80G+），但它既不在
+    # 用户目录的浅层、名字也不固定，靠名字模式永远认不出来，只能点名。
+    {
+        'label': 'uv 包缓存',
+        'hints': [('envjoin', 'LOCALAPPDATA', 'uv')],
+        'level': 'B',
+        'what': 'uv 的包缓存和下载好的 Python：各版本 wheel、解包产物都留着一份',
+        'advice': '可删。先 uv cache clean 清缓存（这步最安全），不用的 Python '
+                  '版本用 uv python uninstall 卸掉；治本：环境变量 '
+                  'UV_CACHE_DIR 指到别的盘',
+        'evidence': ['uv 默认缓存目录（AppData\\Local\\uv）',
+                     '文件极多，这一项常常量不完'],
+    },
+    {
+        'label': 'WSL / 商店应用数据',
+        'hints': [('envjoin', 'LOCALAPPDATA', 'Packages')],
+        'level': 'C',
+        'what': '应用商店类程序和 WSL 发行版的数据；WSL 的 ext4.vhdx 通常在里面',
+        'advice': '别直接删。WSL 走 wsl --export 导出后再 --import 到别的盘；'
+                  '商店程序用系统「应用」里的「移动」按钮',
+        'evidence': ['AppData\\Local\\Packages（含虚拟磁盘）'],
+    },
+    {
+        'label': 'JetBrains IDE 数据',
+        'hints': [('envjoin', 'LOCALAPPDATA', 'JetBrains')],
+        'level': 'B',
+        'what': 'JetBrains 系列 IDE 的索引、缓存和旧版本残留',
+        'advice': '关掉 IDE 后可以删旧版本号的目录；在用的那个走 IDE 内 '
+                  'File → Invalidate Caches',
+        'evidence': ['AppData\\Local\\JetBrains'],
+    },
     {
         'label': '系统临时文件',
         'hints': [('env', 'TEMP'), ('windir', 'Temp')],
@@ -504,32 +537,34 @@ def _walk_size(path, deadline=None, min_age_days=0):
     三件事必须做对：
     - 遇到联接/符号链接就跳过，否则 Docker 目录会让计数翻几倍；
     - 没权限、超时都不是 0，是「没量到」——两者混掉会让大户静默消失；
+      还要分开记：一个是权限问题，一个是时间不够，说法完全不同；
     - 网盘仅在线文件不算本地占用，但要说出来，不能当成不存在。
     """
     total = 0
     cloud = 0
-    incomplete = False
+    denied = False
+    truncated = False
     cutoff = (time.time() - min_age_days * 86400) if min_age_days else None
     stack = [path]
     while stack:
         if _expired(deadline):
-            incomplete = True       # 预算到点：已经统计的部分也不完整
+            truncated = True        # 预算到点：已经统计的部分也不完整
             break
         cur = stack.pop()
         try:
             it = os.scandir(cur)
         except OSError:
-            incomplete = True       # 没权限读这一层，不是空目录
+            denied = True           # 没权限读这一层，不是空目录
             continue
         with it:
             for entry in it:
                 if _expired(deadline):
-                    incomplete = True
+                    truncated = True
                     break
                 try:
                     st = entry.stat(follow_symlinks=False)
                 except OSError:
-                    incomplete = True
+                    denied = True
                     continue
                 if _is_reparse_stat(st):
                     continue
@@ -541,7 +576,8 @@ def _walk_size(path, deadline=None, min_age_days=0):
                     continue
                 if cutoff is None or st.st_mtime < cutoff:
                     total += st.st_size
-    return {'bytes': total, 'incomplete': incomplete, 'cloud_bytes': cloud}
+    return {'bytes': total, 'denied': denied, 'truncated': truncated,
+            'cloud_bytes': cloud}
 
 
 def dir_size(path, deadline=None, min_age_days=0):
@@ -550,9 +586,9 @@ def dir_size(path, deadline=None, min_age_days=0):
 
 
 def path_size_ex(path, deadline=None, min_age_days=0):
-    """文件/目录的体积，外加「读不到」和「云占位」两个信号。
+    """文件/目录的体积，外加「读不到」「没量完」「云占位」三个信号。
 
-    L1 用它：读不到要报出来，不能让一条大户从列表里消失。
+    L1 用它：读不到或者没量完都要报出来，不能让一条大户从列表里消失。
     """
     try:
         if os.path.isfile(path):
@@ -560,14 +596,17 @@ def path_size_ex(path, deadline=None, min_age_days=0):
             if min_age_days:
                 cutoff = time.time() - min_age_days * 86400
                 if st.st_mtime >= cutoff:
-                    return {'bytes': 0, 'incomplete': False, 'cloud_bytes': 0}
+                    return {'bytes': 0, 'denied': False, 'truncated': False,
+                            'cloud_bytes': 0}
             if _is_cloud_stat(st):
-                return {'bytes': 0, 'incomplete': False,
+                return {'bytes': 0, 'denied': False, 'truncated': False,
                         'cloud_bytes': st.st_size}
-            return {'bytes': st.st_size, 'incomplete': False, 'cloud_bytes': 0}
+            return {'bytes': st.st_size, 'denied': False, 'truncated': False,
+                    'cloud_bytes': 0}
         return _walk_size(path, deadline, min_age_days)
     except OSError:
-        return {'bytes': 0, 'incomplete': True, 'cloud_bytes': 0}
+        return {'bytes': 0, 'denied': True, 'truncated': False,
+                'cloud_bytes': 0}
 
 
 def path_size(path, deadline=None, min_age_days=0):
@@ -695,19 +734,27 @@ def scan_known(deadline=None, progress=None, root='C:/'):
                     })
                 continue
             age_days = rule.get('older_than_days', 0)
-            info = path_size_ex(path, deadline, age_days)
+            # 单项上限：uv / Docker 这种目录能吃到几十秒，不设上限会把
+            # 后面所有项的时间全吃光。量不完就如实标出来。
+            item_deadline = deadline
+            if deadline is not None:
+                item_deadline = min(deadline, time.monotonic() + ITEM_BUDGET)
+            info = path_size_ex(path, item_deadline, age_days)
             if info['bytes'] > 0 or info['cloud_bytes'] > 0:
                 value = info['bytes']
-            elif info['incomplete']:
+            elif info['denied'] or info['truncated']:
                 value = None        # 没量到 ≠ 0：留一行让人看见，别静默丢掉
             else:
                 continue
 
             advice = rule['advice']
             evidence = list(rule['evidence'])
-            if info['incomplete']:
+            if info['denied']:
                 advice += '（部分子目录没有访问权限，实际可能更大）'
                 evidence.append('有子目录读不到，这个数偏小')
+            if info['truncated']:
+                advice += '（这次没量完，实际更大）'
+                evidence.append('扫描时间不够，没走完整个目录')
             if info['cloud_bytes'] > 0:
                 advice += (f'其中 {format_size(info["cloud_bytes"])} 是网盘'
                            '「仅在线」文件，本来就不占本地')
@@ -718,7 +765,8 @@ def scan_known(deadline=None, progress=None, root='C:/'):
                 'path': path,
                 'name': rule['label'],
                 'size': value,
-                'denied': info['incomplete'],
+                'denied': info['denied'],
+                'truncated': info['truncated'],
                 'cloud_bytes': info['cloud_bytes'],
                 'level': rule['level'],
                 'what': rule['what'],
@@ -892,6 +940,17 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET):
     items.extend(scan_root_big(deadline, progress, root))
     items.extend(scan_tree(None, deadline, progress))
 
+    # 同一路径可能被两条规则命中（L1 点名 + L2 模式），体积只算一次，
+    # 否则 by_level 合计会翻倍，用户看到的「能清多少」就是假的。
+    seen = set()
+    unique = []
+    for it in items:
+        if it['path'] in seen:
+            continue
+        seen.add(it['path'])
+        unique.append(it)
+    items = unique
+
     items.sort(key=lambda x: (x['size'] or 0), reverse=True)
     usage = disk_usage(root)
     by_level = {'A': 0, 'B': 0, 'C': 0, 'D': 0}
@@ -921,6 +980,10 @@ def summary_line(result):
             parts.append(f'{level}级 {format_size(size)}')
     if result.get('free') is not None:
         parts.append(f'剩余 {format_size(result["free"])}')
+    cut = sum(1 for it in (result.get('items') or [])
+              if isinstance(it, dict) and it.get('truncated'))
+    if cut:
+        parts.append(f'{cut} 项没量完，实际更大')
     other = sum(x.get('size') or 0 for x in (result.get('off_drive') or []))
     if other > 0:
         parts.append(f'另有 {format_size(other)} 在别的盘')

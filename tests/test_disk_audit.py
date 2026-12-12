@@ -190,14 +190,15 @@ def test_scan_known_keeps_same_drive_items(tmp_path, monkeypatch):
 def test_path_size_ex_flags_unreadable():
     res = disk_audit.path_size_ex(r'Z:\这个路径不存在\真的不存在')
     assert res['bytes'] == 0
-    assert res['incomplete'] is True
+    assert res['denied'] is True
 
 
 def test_path_size_ex_normal_dir(tmp_path):
     _touch(tmp_path / 'a.bin', 100)
     res = disk_audit.path_size_ex(str(tmp_path))
     assert res['bytes'] == 100
-    assert res['incomplete'] is False
+    assert res['denied'] is False
+    assert res['truncated'] is False
     assert res['cloud_bytes'] == 0
 
 
@@ -209,13 +210,33 @@ def test_scan_known_keeps_unreadable_entry(tmp_path, monkeypatch):
                         _one_rule('读不到的目录', str(target)))
     monkeypatch.setattr(
         disk_audit, 'path_size_ex',
-        lambda *a, **k: {'bytes': 0, 'incomplete': True, 'cloud_bytes': 0})
+        lambda *a, **k: {'bytes': 0, 'denied': True, 'truncated': False,
+                         'cloud_bytes': 0})
 
     items, _ = disk_audit.scan_known(root=str(tmp_path))
     assert len(items) == 1
     assert items[0]['size'] is None          # 不是 0
     assert items[0]['denied'] is True
     assert any('读不到' in e for e in items[0]['evidence'])
+
+
+def test_scan_known_explains_truncated_walk(tmp_path, monkeypatch):
+    """量不完要说「没量完」，不能和「没权限」混成一句话。"""
+    target = tmp_path / 'huge'
+    target.mkdir()
+    monkeypatch.setattr(disk_audit, 'KNOWN_RULES',
+                        _one_rule('大目录', str(target)))
+    monkeypatch.setattr(
+        disk_audit, 'path_size_ex',
+        lambda *a, **k: {'bytes': 1024, 'denied': False, 'truncated': True,
+                         'cloud_bytes': 0})
+
+    items, _ = disk_audit.scan_known(root=str(tmp_path))
+    assert items[0]['size'] == 1024
+    assert items[0]['truncated'] is True
+    assert '没量完' in items[0]['advice']
+    assert any('时间不够' in e for e in items[0]['evidence'])
+    assert not any('读不到' in e for e in items[0]['evidence'])
 
 
 def test_scan_known_separates_cloud_placeholders(tmp_path, monkeypatch):
@@ -226,7 +247,7 @@ def test_scan_known_separates_cloud_placeholders(tmp_path, monkeypatch):
                         _one_rule('网盘目录', str(target)))
     monkeypatch.setattr(
         disk_audit, 'path_size_ex',
-        lambda *a, **k: {'bytes': 0, 'incomplete': False,
+        lambda *a, **k: {'bytes': 0, 'denied': False, 'truncated': False,
                          'cloud_bytes': 8 * 1024 ** 3})
 
     items, _ = disk_audit.scan_known(root=str(tmp_path))
@@ -270,6 +291,16 @@ def test_summary_line_mentions_levels_and_free():
     }
     line = disk_audit.summary_line(result)
     assert 'A级' in line and 'B级' in line and '剩余' in line
+
+
+def test_summary_line_flags_truncated_items():
+    """没量完的项要在总结里点出来，否则用户会把偏小的数字当真。"""
+    result = {
+        'level_bytes': {'B': 1024 ** 3}, 'free': None,
+        'items': [{'truncated': True}, {'truncated': False}],
+    }
+    line = disk_audit.summary_line(result)
+    assert '没量完' in line
 
 
 def test_summary_line_empty():
