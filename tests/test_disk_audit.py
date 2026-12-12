@@ -144,6 +144,48 @@ def test_scan_tree_tolerates_missing_root():
     assert disk_audit.scan_tree([r'Z:\不存在的根目录']) == []
 
 
+# ---------------------------------------------------------------- 本盘校验
+def test_on_drive_recognises_same_and_other_drive():
+    assert disk_audit._on_drive(r'C:\Users\x\Documents', 'C:/')
+    assert disk_audit._on_drive('C:/Temp', 'C:/')
+    assert not disk_audit._on_drive(r'D:\Documents\WeChat Files', 'C:/')
+
+
+def _one_rule(label, path):
+    return [{
+        'label': label, 'hints': [('literal', path)], 'level': 'C',
+        'what': '测试条目', 'advice': '测试建议', 'evidence': ['测试规则'],
+    }]
+
+
+def test_scan_known_moves_other_drive_items_out_of_total(tmp_path,
+                                                         monkeypatch):
+    """微信搬到别的盘后，不该再算进这个盘的体积。"""
+    moved = tmp_path / 'WeChat Files'
+    _touch(moved / 'a.dat', 4096)
+    monkeypatch.setattr(disk_audit, 'KNOWN_RULES',
+                        _one_rule('微信 / QQ 聊天文件', str(moved)))
+
+    # root 指到另一个盘符 —— 这条本该被判成「在别的盘」
+    items, off_drive = disk_audit.scan_known(root='Z:/')
+    assert items == []
+    assert len(off_drive) == 1
+    assert off_drive[0]['size'] >= 4096
+    assert 'WeChat' in off_drive[0]['path']
+
+
+def test_scan_known_keeps_same_drive_items(tmp_path, monkeypatch):
+    here = tmp_path / 'cache'
+    _touch(here / 'a.tmp', 2048)
+    monkeypatch.setattr(disk_audit, 'KNOWN_RULES',
+                        _one_rule('系统临时文件', str(here)))
+
+    root = os.path.splitdrive(str(tmp_path))[0] + '/'
+    items, off_drive = disk_audit.scan_known(root=root)
+    assert len(items) == 1 and items[0]['size'] >= 2048
+    assert off_drive == []
+
+
 # ---------------------------------------------------------------- 汇总
 def test_summary_line_mentions_levels_and_free():
     result = {

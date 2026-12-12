@@ -102,6 +102,21 @@ def _is_dir_stat(st):
                 & FILE_ATTRIBUTE_DIRECTORY)
 
 
+def _on_drive(path, root):
+    """这个路径是不是就落在被体检的那个盘上。
+
+    必须有这一关：Known Folder 解析出来的路径可能已经被重定向到别的盘
+    （典型是微信「文件管理」改到 D 盘后，文档目录下的 WeChat Files 成了
+    D 盘的东西）。不判就直接算进 C 盘体积，用户会照着错误的方向删。
+    """
+    try:
+        here = os.path.splitdrive(os.path.abspath(path))[0]
+        want = os.path.splitdrive(os.path.abspath(root))[0]
+    except (ValueError, OSError):
+        return True                 # 判不出来就按本盘算，宁可多报不漏报
+    return not want or here.lower() == want.lower()
+
+
 # ============================================================
 # L1：已知位置（环境变量 + Known Folder，跨机器可用）
 # ============================================================
@@ -581,15 +596,30 @@ def _emit(progress, item):
             pass
 
 
-def scan_known(deadline=None, progress=None):
-    """L1：按规则表查已知位置。毫秒级，用户先看到的就是这些。"""
+def scan_known(deadline=None, progress=None, root='C:/'):
+    """L1：按规则表查已知位置。毫秒级，用户先看到的就是这些。
+
+    返回 (本盘条目, 落在别的盘的条目)。
+    不在本盘的东西绝不混进体积合计——它不占这个盘，
+    但也要说出来，否则用户会以为「我的微信哪去了」。
+    """
     items = []
+    off_drive = []
     for rule in KNOWN_RULES:
         for hint in rule['hints']:
             if _expired(deadline):
-                return items
+                return items, off_drive
             path = _resolve(hint)
             if not path or not os.path.exists(path):
+                continue
+            if not _on_drive(path, root):
+                size = path_size(path, deadline)
+                if size > 0:
+                    off_drive.append({
+                        'path': path,
+                        'name': rule['label'],
+                        'size': size,
+                    })
                 continue
             age_days = rule.get('older_than_days', 0)
             size = path_size(path, deadline, age_days)
@@ -608,7 +638,7 @@ def scan_known(deadline=None, progress=None):
             }
             items.append(item)
             _emit(progress, item)
-    return items
+    return items, off_drive
 
 
 def default_roots():
@@ -731,20 +761,23 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET):
     """
     deadline = time.monotonic() + budget
     items = []
-    items.extend(scan_known(deadline, progress))
+    known_items, off_drive = scan_known(deadline, progress, root)
+    items.extend(known_items)
     items.extend(scan_tree(None, deadline, progress))
 
-    items.sort(key=lambda x: x['size'], reverse=True)
+    items.sort(key=lambda x: (x['size'] or 0), reverse=True)
     usage = disk_usage(root)
     by_level = {'A': 0, 'B': 0, 'C': 0}
     for it in items:
-        by_level[it['level']] = by_level.get(it['level'], 0) + it['size']
+        by_level[it['level']] = (by_level.get(it['level'], 0)
+                                 + (it['size'] or 0))
     return {
         'root': root,
         'total': usage[0] if usage else None,
         'used': usage[1] if usage else None,
         'free': usage[2] if usage else None,
         'items': items,
+        'off_drive': off_drive,
         'level_bytes': by_level,
         'truncated': _expired(deadline),
     }
@@ -761,6 +794,9 @@ def summary_line(result):
             parts.append(f'{level}级 {format_size(size)}')
     if result.get('free') is not None:
         parts.append(f'剩余 {format_size(result["free"])}')
+    other = sum(x.get('size') or 0 for x in (result.get('off_drive') or []))
+    if other > 0:
+        parts.append(f'另有 {format_size(other)} 在别的盘')
     return ' · '.join(parts) if parts else '没有发现明显的占用大户'
 
 
