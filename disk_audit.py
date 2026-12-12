@@ -34,6 +34,14 @@ BIG_FILE_LIMIT = 30                # 大文件最多列几项
 
 FILE_ATTRIBUTE_DIRECTORY = 0x10
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+# 网盘「仅在线」占位文件：逻辑上有大小，内容其实不在本地盘上。
+# Offline | RecallOnOpen | RecallOnDataAccess 三个位任一命中即算。
+FILE_ATTRIBUTE_OFFLINE = 0x1000
+FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x40000
+FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x400000
+CLOUD_ATTRIBUTES = (FILE_ATTRIBUTE_OFFLINE
+                    | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
 
 # 这些目录体量巨大且无分析价值（或会拖死扫描），一律不深入。
 # AppData / 微信 / OneDrive 里的重点位置已经由 L1 规则表单独报了，
@@ -100,6 +108,15 @@ def _is_reparse_stat(st):
 def _is_dir_stat(st):
     return bool(getattr(st, 'st_file_attributes', 0)
                 & FILE_ATTRIBUTE_DIRECTORY)
+
+
+def _is_cloud_stat(st):
+    """网盘「仅在线」占位文件：报得出大小，内容却不在本机。
+
+    不单独拎出来的话，一个全是云占位文件的目录会被算成几十 G 本地占用，
+    用户照着去删，删掉的是云端的副本（别的设备会一起消失）。
+    """
+    return bool(getattr(st, 'st_file_attributes', 0) & CLOUD_ATTRIBUTES)
 
 
 def _on_drive(path, root):
@@ -481,56 +498,81 @@ EXT_RULES = {
 # ============================================================
 # 体积计算
 # ============================================================
-def dir_size(path, deadline=None, min_age_days=0):
-    """递归统计目录体积。
+def _walk_size(path, deadline=None, min_age_days=0):
+    """递归统计目录体积，同时记下「有没有读不到」和「多少在云端」。
 
     三件事必须做对：
     - 遇到联接/符号链接就跳过，否则 Docker 目录会让计数翻几倍；
-    - 遇到没权限的目录直接跳过，不抛异常（系统目录经常这样）；
-    - 预算到点就返回已统计的部分，宁可少算也不卡住。
+    - 没权限、超时都不是 0，是「没量到」——两者混掉会让大户静默消失；
+    - 网盘仅在线文件不算本地占用，但要说出来，不能当成不存在。
     """
     total = 0
+    cloud = 0
+    incomplete = False
     cutoff = (time.time() - min_age_days * 86400) if min_age_days else None
     stack = [path]
     while stack:
         if _expired(deadline):
+            incomplete = True       # 预算到点：已经统计的部分也不完整
             break
         cur = stack.pop()
         try:
             it = os.scandir(cur)
         except OSError:
+            incomplete = True       # 没权限读这一层，不是空目录
             continue
         with it:
             for entry in it:
                 if _expired(deadline):
+                    incomplete = True
                     break
                 try:
                     st = entry.stat(follow_symlinks=False)
                 except OSError:
+                    incomplete = True
                     continue
                 if _is_reparse_stat(st):
                     continue
                 if _is_dir_stat(st):
                     stack.append(entry.path)
-                else:
-                    if cutoff is None or st.st_mtime < cutoff:
-                        total += st.st_size
-    return total
+                    continue
+                if _is_cloud_stat(st):
+                    cloud += st.st_size
+                    continue
+                if cutoff is None or st.st_mtime < cutoff:
+                    total += st.st_size
+    return {'bytes': total, 'incomplete': incomplete, 'cloud_bytes': cloud}
 
 
-def path_size(path, deadline=None, min_age_days=0):
-    """文件返回自身大小，目录返回递归体积。"""
+def dir_size(path, deadline=None, min_age_days=0):
+    """递归统计目录体积（只要字节数）。"""
+    return _walk_size(path, deadline, min_age_days)['bytes']
+
+
+def path_size_ex(path, deadline=None, min_age_days=0):
+    """文件/目录的体积，外加「读不到」和「云占位」两个信号。
+
+    L1 用它：读不到要报出来，不能让一条大户从列表里消失。
+    """
     try:
         if os.path.isfile(path):
             st = os.stat(path)
             if min_age_days:
                 cutoff = time.time() - min_age_days * 86400
                 if st.st_mtime >= cutoff:
-                    return 0
-            return st.st_size
-        return dir_size(path, deadline, min_age_days)
+                    return {'bytes': 0, 'incomplete': False, 'cloud_bytes': 0}
+            if _is_cloud_stat(st):
+                return {'bytes': 0, 'incomplete': False,
+                        'cloud_bytes': st.st_size}
+            return {'bytes': st.st_size, 'incomplete': False, 'cloud_bytes': 0}
+        return _walk_size(path, deadline, min_age_days)
     except OSError:
-        return 0
+        return {'bytes': 0, 'incomplete': True, 'cloud_bytes': 0}
+
+
+def path_size(path, deadline=None, min_age_days=0):
+    """文件返回自身大小，目录返回递归体积（只要字节数）。"""
+    return path_size_ex(path, deadline, min_age_days)['bytes']
 
 
 # ============================================================
@@ -653,17 +695,35 @@ def scan_known(deadline=None, progress=None, root='C:/'):
                     })
                 continue
             age_days = rule.get('older_than_days', 0)
-            size = path_size(path, deadline, age_days)
-            if size <= 0:
+            info = path_size_ex(path, deadline, age_days)
+            if info['bytes'] > 0 or info['cloud_bytes'] > 0:
+                value = info['bytes']
+            elif info['incomplete']:
+                value = None        # 没量到 ≠ 0：留一行让人看见，别静默丢掉
+            else:
                 continue
+
+            advice = rule['advice']
+            evidence = list(rule['evidence'])
+            if info['incomplete']:
+                advice += '（部分子目录没有访问权限，实际可能更大）'
+                evidence.append('有子目录读不到，这个数偏小')
+            if info['cloud_bytes'] > 0:
+                advice += (f'其中 {format_size(info["cloud_bytes"])} 是网盘'
+                           '「仅在线」文件，本来就不占本地')
+                evidence.append(
+                    f'仅在线文件 {format_size(info["cloud_bytes"])}，未计入本地')
+
             item = {
                 'path': path,
                 'name': rule['label'],
-                'size': size,
+                'size': value,
+                'denied': info['incomplete'],
+                'cloud_bytes': info['cloud_bytes'],
                 'level': rule['level'],
                 'what': rule['what'],
-                'advice': rule['advice'],
-                'evidence': list(rule['evidence']),
+                'advice': advice,
+                'evidence': evidence,
                 'orphan': False,
                 'source': 'known',
             }

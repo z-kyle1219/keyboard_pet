@@ -186,6 +186,56 @@ def test_scan_known_keeps_same_drive_items(tmp_path, monkeypatch):
     assert off_drive == []
 
 
+# ---------------------------------------------------------------- 读不到 / 云占位
+def test_path_size_ex_flags_unreadable():
+    res = disk_audit.path_size_ex(r'Z:\这个路径不存在\真的不存在')
+    assert res['bytes'] == 0
+    assert res['incomplete'] is True
+
+
+def test_path_size_ex_normal_dir(tmp_path):
+    _touch(tmp_path / 'a.bin', 100)
+    res = disk_audit.path_size_ex(str(tmp_path))
+    assert res['bytes'] == 100
+    assert res['incomplete'] is False
+    assert res['cloud_bytes'] == 0
+
+
+def test_scan_known_keeps_unreadable_entry(tmp_path, monkeypatch):
+    """读不到的目录要出现在列表里，不能被当成空目录静默丢掉。"""
+    target = tmp_path / 'locked'
+    target.mkdir()
+    monkeypatch.setattr(disk_audit, 'KNOWN_RULES',
+                        _one_rule('读不到的目录', str(target)))
+    monkeypatch.setattr(
+        disk_audit, 'path_size_ex',
+        lambda *a, **k: {'bytes': 0, 'incomplete': True, 'cloud_bytes': 0})
+
+    items, _ = disk_audit.scan_known(root=str(tmp_path))
+    assert len(items) == 1
+    assert items[0]['size'] is None          # 不是 0
+    assert items[0]['denied'] is True
+    assert any('读不到' in e for e in items[0]['evidence'])
+
+
+def test_scan_known_separates_cloud_placeholders(tmp_path, monkeypatch):
+    """网盘仅在线文件不算本地占用，但要单独说出来。"""
+    target = tmp_path / 'onedrive'
+    target.mkdir()
+    monkeypatch.setattr(disk_audit, 'KNOWN_RULES',
+                        _one_rule('网盘目录', str(target)))
+    monkeypatch.setattr(
+        disk_audit, 'path_size_ex',
+        lambda *a, **k: {'bytes': 0, 'incomplete': False,
+                         'cloud_bytes': 8 * 1024 ** 3})
+
+    items, _ = disk_audit.scan_known(root=str(tmp_path))
+    assert len(items) == 1
+    assert items[0]['size'] == 0
+    assert items[0]['cloud_bytes'] == 8 * 1024 ** 3
+    assert any('仅在线' in e for e in items[0]['evidence'])
+
+
 # ---------------------------------------------------------------- 盘根大块头
 def test_scan_root_big_reports_system_files(tmp_path):
     _touch(tmp_path / 'hiberfil.sys', 4096)

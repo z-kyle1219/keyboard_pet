@@ -297,7 +297,7 @@ class DiskMixin:
 
         for iid in tree.get_children():
             tree.delete(iid)
-        ordered = sorted(self._disk_items, key=lambda x: x['size'],
+        ordered = sorted(self._disk_items, key=lambda x: (x['size'] or 0),
                          reverse=True)
         self._disk_items = ordered
         for index, item in enumerate(ordered, start=1):
