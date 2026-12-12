@@ -221,6 +221,18 @@ def _resolve(hint):
 #   A 随时可删   —— 删了系统/软件自己会重建
 #   B 删了要重建 —— 能删，但要等它重新下载/编译一会儿
 #   C 你自己判断 —— 我们只报告位置和大小，不下结论
+#   D 只能搬或关 —— 删了会出事，正确出路是迁走或关掉那个功能
+#
+# 等级之外再挂一个 action：用户读完「这是什么」之后，下一步到底该做什么。
+# 缺省按等级推，个别条目（微信、休眠文件）由规则表自己指定。
+ACTION_BY_LEVEL = {'A': 'clean', 'B': 'clean', 'C': 'judge', 'D': 'move'}
+ACTION_TEXT = {
+    'clean': '清（系统或软件会自己重建）',
+    'move': '搬到别的盘（不是删）',
+    'disable': '关掉那个功能（随时能开回来）',
+    'keep': '不用管',
+    'judge': '先确认再决定',
+}
 KNOWN_RULES = [
     # ---- AppData 常驻大户：排在最前，先量最费时的 ----
     # AppData 是 C 盘最集中的大户堆（实测单 uv 一家就能到 80G+），但它既不在
@@ -341,6 +353,7 @@ KNOWN_RULES = [
                   ('knownjoin', 'documents', 'xwechat_files'),
                   ('knownjoin', 'documents', 'Tencent Files')],
         'level': 'C',
+        'action': 'move',
         'what': '聊天记录里的图片、视频、文件——真正的聊天数据库也在这里',
         'advice': '别直接删。正确做法是在软件设置里把存储位置改到 D 盘，'
                   '软件会自己迁移；这里删了聊天记录里的图片就没了',
@@ -350,6 +363,7 @@ KNOWN_RULES = [
         'label': 'Docker 数据目录',
         'hints': [('envjoin', 'LOCALAPPDATA', 'Docker')],
         'level': 'B',
+        'action': 'move',
         'what': 'Docker Desktop 的数据，镜像层和容器都在这里',
         'advice': '别手动删。用 Docker Desktop 设置里的「清理磁盘镜像」；'
                   '真正的大头通常是一个 .vhdx（见下方条目）',
@@ -365,6 +379,7 @@ ROOT_SYSTEM_FILES = {
     'hiberfil.sys': {
         'label': '休眠文件（hiberfil.sys）',
         'level': 'D',
+        'action': 'disable',
         'what': '休眠镜像：把当前内存整份存到硬盘，供「休眠」和「快速启动」使用',
         'advice': '不能直接删。不用休眠就关掉它——管理员终端执行 '
                   'powercfg /h off，这块空间立刻归还；哪天要用再 powercfg /h on',
@@ -374,6 +389,7 @@ ROOT_SYSTEM_FILES = {
     'pagefile.sys': {
         'label': '虚拟内存页面文件（pagefile.sys）',
         'level': 'D',
+        'action': 'move',
         'what': '内存不够时系统用来顶替的磁盘空间，几乎所有程序都依赖它',
         'advice': '不能删。嫌它占地方可以在「系统属性 → 高级 → 性能 → '
                   '虚拟内存」里迁到别的盘，或按内存大小调小上限',
@@ -382,6 +398,7 @@ ROOT_SYSTEM_FILES = {
     'swapfile.sys': {
         'label': '应用交换文件（swapfile.sys）',
         'level': 'D',
+        'action': 'keep',
         'what': '给应用商店类程序用的交换文件，由系统自己管',
         'advice': '几十 MB 量级，不用管；删不掉，也不该删',
         'evidence': ['位于系统盘根的应用交换文件'],
@@ -769,6 +786,8 @@ def scan_known(deadline=None, progress=None, root='C:/'):
                 'truncated': info['truncated'],
                 'cloud_bytes': info['cloud_bytes'],
                 'level': rule['level'],
+                'action': rule.get('action',
+                                   ACTION_BY_LEVEL.get(rule['level'], 'judge')),
                 'what': rule['what'],
                 'advice': advice,
                 'evidence': evidence,
@@ -804,6 +823,8 @@ def scan_root_big(deadline=None, progress=None, root='C:/'):
             'name': rule['label'],
             'size': size,
             'level': rule['level'],
+            'action': rule.get('action',
+                               ACTION_BY_LEVEL.get(rule['level'], 'judge')),
             'what': rule['what'],
             'advice': rule['advice'],
             'evidence': list(rule['evidence']),
@@ -927,6 +948,26 @@ def disk_usage(root='C:/'):
         return None
 
 
+# 剩余比例切档。25 / 15 / 10 是常见口径：
+# >25% 宽裕，15~25% 该留意，10~15% 已经紧，<10% 随时可能写不进去。
+_HEALTH_STEPS = ((0.25, '健康'), (0.15, '关注'), (0.10, '偏紧'))
+
+
+def disk_health(total, free):
+    """按剩余比例给一句人话结论；量不到就返回 None——不猜。
+
+    只报「A级 3.8G / 剩余 51G」是不够的：普通人看不出 51G 算多还是算少。
+    给一个档位，用户才知道今天要不要动手。
+    """
+    if not total or free is None or total <= 0:
+        return None
+    pct = free / total
+    for threshold, label in _HEALTH_STEPS:
+        if pct > threshold:
+            return {'pct': pct, 'label': label}
+    return {'pct': pct, 'label': '危险'}
+
+
 def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET):
     """跑一次完整体检（已知位置 → 模式 → 大文件），返回汇总。
 
@@ -951,6 +992,10 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET):
         unique.append(it)
     items = unique
 
+    # 等级 → 动作兜底：规则表没显式指定时，按等级推一个「下一步做什么」。
+    for it in items:
+        it.setdefault('action', ACTION_BY_LEVEL.get(it.get('level'), 'judge'))
+
     items.sort(key=lambda x: (x['size'] or 0), reverse=True)
     usage = disk_usage(root)
     by_level = {'A': 0, 'B': 0, 'C': 0, 'D': 0}
@@ -962,6 +1007,7 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET):
         'total': usage[0] if usage else None,
         'used': usage[1] if usage else None,
         'free': usage[2] if usage else None,
+        'health': disk_health(usage[0], usage[2]) if usage else None,
         'items': items,
         'off_drive': off_drive,
         'level_bytes': by_level,
@@ -979,7 +1025,16 @@ def summary_line(result):
         if size > 0:
             parts.append(f'{level}级 {format_size(size)}')
     if result.get('free') is not None:
-        parts.append(f'剩余 {format_size(result["free"])}')
+        free = result['free']
+        total = result.get('total')
+        health = result.get('health') or {}
+        if total:
+            pct = free / total * 100
+            tail = f'，{health["label"]}' if health.get('label') else ''
+            parts.append(f'剩余 {format_size(free)} / {format_size(total)}'
+                         f'（{pct:.0f}%{tail}）')
+        else:
+            parts.append(f'剩余 {format_size(free)}')
     cut = sum(1 for it in (result.get('items') or [])
               if isinstance(it, dict) and it.get('truncated'))
     if cut:

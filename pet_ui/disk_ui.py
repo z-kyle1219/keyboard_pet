@@ -345,6 +345,9 @@ class DiskMixin:
             return
         self._disk_path_label.config(text=item['path'])
         lines = list(item.get('evidence') or [])
+        action = disk_audit.ACTION_TEXT.get(item.get('action'))
+        if action:
+            lines.append(f'下一步：{action}')
         if item.get('advice'):
             lines.append('→ ' + item['advice'])
         self._disk_evidence_label.config(text='\n'.join(lines))

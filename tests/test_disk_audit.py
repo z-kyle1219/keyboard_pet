@@ -309,6 +309,41 @@ def test_summary_line_empty():
     assert disk_audit.summary_line(None) == '体检失败'
 
 
+# ---------------------------------------------------------------- 水位线 / 动作
+def test_disk_health_thresholds():
+    g = 1024 ** 3
+    assert disk_audit.disk_health(100 * g, 30 * g)['label'] == '健康'
+    assert disk_audit.disk_health(100 * g, 20 * g)['label'] == '关注'
+    assert disk_audit.disk_health(100 * g, 12 * g)['label'] == '偏紧'
+    assert disk_audit.disk_health(100 * g, 5 * g)['label'] == '危险'
+
+
+def test_disk_health_without_numbers_returns_none():
+    assert disk_audit.disk_health(None, None) is None
+    assert disk_audit.disk_health(0, 0) is None
+
+
+def test_root_system_files_declare_action():
+    """休眠/页面文件不能被建议「清理」，动作只能是关或搬。"""
+    acts = {n: r.get('action')
+            for n, r in disk_audit.ROOT_SYSTEM_FILES.items()}
+    assert acts['hiberfil.sys'] == 'disable'
+    assert acts['pagefile.sys'] == 'move'
+    assert acts['swapfile.sys'] == 'keep'
+    assert 'clean' not in acts.values()
+
+
+def test_action_table_is_consistent():
+    assert disk_audit.ACTION_BY_LEVEL['A'] == 'clean'
+    assert disk_audit.ACTION_BY_LEVEL['D'] == 'move'
+    assert set(disk_audit.ACTION_BY_LEVEL.values()) <= set(
+        disk_audit.ACTION_TEXT)
+    for rule in disk_audit.KNOWN_RULES:
+        action = rule.get('action')
+        if action is not None:
+            assert action in disk_audit.ACTION_TEXT, rule['label']
+
+
 # ---------------------------------------------------------------- 规则表自检
 def test_known_rules_shape():
     """规则表是数据，写错了会在运行时静默失效，这里钉住基本形状。"""
