@@ -190,10 +190,16 @@ def known_folder(name):
     return path
 
 
-def _resolve(hint):
-    """把规则里的「位置提示」解析成真实路径。"""
+def _resolve(hint, root='C:/'):
+    """把规则里的「位置提示」解析成真实路径。
+
+    root 只给 'rootjoin' 用：回收站这类目录位于「被体检的那个盘的根」下，
+    写死 C: 会让换盘扫描时指向错误的盘。
+    """
     try:
         kind = hint[0]
+        if kind == 'rootjoin':
+            return os.path.join(root, hint[1])
         if kind == 'env':
             return os.environ.get(hint[1]) or None
         if kind == 'envjoin':
@@ -277,6 +283,7 @@ _GROUP_BY_LABEL = {
     'conda 包缓存': 'develop',
     '微信 / QQ 聊天文件': 'chat',
     'Docker 数据目录': 'develop',
+    '回收站': 'personal',
 }
 
 
@@ -428,6 +435,18 @@ KNOWN_RULES = [
         'advice': '别手动删。用 Docker Desktop 设置里的「清理磁盘镜像」；'
                   '真正的大头通常是一个 .vhdx（见下方条目）',
         'evidence': ['Docker Desktop 默认数据目录'],
+    },
+    # ---- 便宜项：1 秒能量完，但一直没进表，等于白丢一块 ----
+    {
+        'label': '回收站',
+        'hints': [('rootjoin', '$Recycle.Bin')],
+        'level': 'C',
+        'what': '你删掉的东西的暂存区。它不是缓存——系统不会重建里面的内容',
+        'advice': '可以清空，但清之前先扫一眼有没有误删想找回的。'
+                  '清空后普通手段拿不回来，只能靠数据恢复工具碰运气；'
+                  '清空方式：桌面上右键回收站 → 清空回收站',
+        'evidence': ['盘根的回收站目录（按用户 SID 分开放）',
+                     '里面是用户已主动删除的文件，不是系统垃圾'],
     },
 ]
 
@@ -871,7 +890,7 @@ def scan_known(deadline=None, progress=None, root='C:/'):
         for hint in rule['hints']:
             if _expired(deadline):
                 return items, off_drive
-            path = _resolve(hint)
+            path = _resolve(hint, root)
             if not path or not os.path.exists(path):
                 continue
             if not _on_drive(path, root):
@@ -981,7 +1000,7 @@ def scan_system_dirs(deadline=None, progress=None, root='C:/'):
             break
         path = None
         for hint in rule['hints']:
-            candidate = _resolve(hint)
+            candidate = _resolve(hint, root)
             if candidate and os.path.isdir(candidate):
                 path = candidate
                 break

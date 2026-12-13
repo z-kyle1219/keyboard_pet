@@ -549,8 +549,25 @@ def test_known_rules_shape():
         assert rule['label'] and rule['what'] and rule['advice']
         assert rule['hints'], f'{rule["label"]} 没有位置提示'
         for hint in rule['hints']:
+            # rootjoin = 挂在「被体检的那个盘的根」下面，例如 $Recycle.Bin
             assert hint[0] in ('env', 'envjoin', 'windir', 'known',
-                               'knownjoin', 'home', 'literal')
+                               'knownjoin', 'home', 'literal', 'rootjoin')
+
+
+def test_rootjoin_follows_the_scanned_drive():
+    """回收站这类目录要跟着 root 走，写死 C: 会在扫别的盘时指错地方。"""
+    hint = ('rootjoin', '$Recycle.Bin')
+    assert disk_audit._resolve(hint, 'C:/') == os.path.join('C:/', '$Recycle.Bin')
+    assert disk_audit._resolve(hint, 'D:/') == os.path.join('D:/', '$Recycle.Bin')
+
+
+def test_recycle_bin_is_in_the_rule_table():
+    """回收站实测可读、3.2G，漏掉它是白丢一块。"""
+    rule = next((r for r in disk_audit.KNOWN_RULES
+                 if r['label'] == '回收站'), None)
+    assert rule is not None, '回收站必须进规则表'
+    assert rule['level'] == 'C', '里面是用户删掉的东西，不是系统会重建的垃圾'
+    assert disk_audit._GROUP_BY_LABEL['回收站'] == 'personal'
 
 
 def test_pattern_rules_shape():
