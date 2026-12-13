@@ -30,6 +30,18 @@ pip install -r requirements.txt
 python main.py
 ```
 
+## 安装包构建
+
+在 Windows 上运行 `packaging/build_windows.ps1 -Package installer`，
+生成带安装向导的 `dist/installer/KeyboardPet-Setup-*.exe`。
+需要 Windows x64、Python 3.11、uv、PyInstaller 和 Inno Setup 6。
+
+在 macOS 上运行 `bash packaging/build_macos.sh`，生成
+`dist/KeyboardPet-macOS-*.dmg`。macOS 首次全局键盘监听需要在
+「系统设置 → 隐私与安全性 → 输入监控」中授权。
+macOS 版本不包含 Windows 专属的琥珀、剪贴板夹、C 盘体检和一键最小化。
+也可以在 GitHub Actions 手动运行 Build installers 工作流分别构建两个平台。
+
 > 没填百度翻译的 key 也能正常跑，只是点翻译会提示「还没配置」。
 
 ## 使用

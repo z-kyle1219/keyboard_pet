@@ -7,12 +7,27 @@
 """
 import json
 import os
+import sys
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-ASSETS_DIR = os.path.join(BASE_DIR, 'assets')
+FROZEN = bool(getattr(sys, 'frozen', False))
+RESOURCE_DIR = (os.path.join(os.path.dirname(sys.executable), '_internal')
+                if FROZEN else os.path.dirname(os.path.abspath(__file__)))
+if FROZEN:
+    RESOURCE_DIR = getattr(sys, '_MEIPASS', RESOURCE_DIR)
+if FROZEN:
+    if os.name == 'nt':
+        data_root = os.environ.get('LOCALAPPDATA', os.path.expanduser('~'))
+    else:
+        data_root = os.path.join(os.path.expanduser('~'), 'Library',
+                                 'Application Support')
+    BASE_DIR = os.path.join(data_root, 'KeyboardPet')
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ASSETS_DIR = os.path.join(RESOURCE_DIR, 'assets')
 
 # 用户上传的头像：是用户自己的照片，含个人信息，不入库（见 .gitignore）
-USER_ICONS_DIR = os.path.join(ASSETS_DIR, 'user')
+USER_ICONS_DIR = os.path.join(BASE_DIR, 'assets', 'user') if FROZEN else os.path.join(
+    ASSETS_DIR, 'user')
 # 记住上次选了哪个头像、上次从哪个目录选图（存相对 BASE_DIR 的路径，
 # 整个目录搬走也不失效）
 ICON_STATE_PATH = os.path.join(BASE_DIR, 'icon_state.json')
@@ -133,7 +148,7 @@ def _write_state(**updates):
 def current_icon_path():
     """当前该显示哪张图。
 
-    顺序：记住的头像 → 仓库猫头像 → assets/ 根目录自动发现的本机头像
+    顺序：记住的头像 → 黑猫 → 其他仓库猫 → assets/ 根目录本机头像
     → 第一张用户上传的头像。都没有才返回 None。
     """
     rel = _read_state().get('icon') or ''
@@ -143,7 +158,8 @@ def current_icon_path():
             return path
     cats = _clack_icon_choices()
     if cats:
-        return cats[0][1]
+        black = next((path for label, path in cats if label == '黑猫'), None)
+        return black or cats[0][1]
     found = find_icon()
     if found:
         return found
@@ -159,7 +175,14 @@ def set_current_icon(path):
     """
     global PET_ICON
     PET_ICON = path
-    rel = os.path.relpath(path, BASE_DIR).replace(os.sep, '/') if path else None
+    rel = None
+    if path:
+        try:
+            rel = os.path.relpath(path, BASE_DIR)
+        except ValueError:
+            # Windows 安装目录和用户数据目录可以位于不同盘符。
+            rel = os.path.abspath(path)
+        rel = rel.replace(os.sep, '/')
     return _write_state(icon=rel)
 
 

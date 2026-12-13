@@ -22,6 +22,7 @@ ENV/
 # ===================== 打包 / 构建 =====================
 build/
 dist/
+packaging/.venv-build/
 *.egg-info/
 .eggs/
 

@@ -47,6 +47,25 @@ def test_lists_shipped_cat_presets(dirs):
     assert config.list_icon_choices()[0] == ('黑猫', str(cats / 'black.png'))
 
 
+def test_black_cat_is_first_run_default(dirs):
+    assets, _ = dirs
+    cats = assets / 'clack-clack'
+    cats.mkdir()
+    black = _png(cats / 'black.png')
+    _png(cats / 'siamese.png')
+    assert config.current_icon_path() == black
+
+
+def test_saved_icon_selection_overrides_black_default(dirs):
+    assets, _ = dirs
+    cats = assets / 'clack-clack'
+    cats.mkdir()
+    _png(cats / 'black.png')
+    selected = _png(cats / 'siamese.png')
+    config.set_current_icon(selected)
+    assert config.current_icon_path() == selected
+
+
 def test_no_icons_returns_empty_choices(dirs):
     assert config.list_icon_choices() == []
 
@@ -106,6 +125,20 @@ def test_set_icon_updates_module_and_disk(dirs, monkeypatch):
     assert config.PET_ICON == p
     with open(config.ICON_STATE_PATH, encoding='utf-8') as f:
         assert json.load(f)['icon'].replace('\\', '/').endswith('assets/me.png')
+
+
+def test_set_icon_across_drives_round_trips(dirs, monkeypatch):
+    assets, _ = dirs
+    selected = _png(assets / 'me.png')
+    monkeypatch.setattr(config, 'PET_ICON', None)
+
+    def cross_drive_relpath(path, start):
+        raise ValueError('different drives')
+
+    with monkeypatch.context() as paths:
+        paths.setattr(config.os.path, 'relpath', cross_drive_relpath)
+        assert config.set_current_icon(selected)
+    assert config.current_icon_path() == selected
 
 
 def test_set_icon_keeps_pick_dir(dirs, monkeypatch):

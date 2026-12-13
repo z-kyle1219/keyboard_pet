@@ -3,6 +3,7 @@
 菜单条目沿轻微弧线排列，滚轮或方向键切换焦点，点击焦点条目执行。
 """
 import math
+import sys
 import tkinter as tk
 
 from PIL import Image, ImageDraw, ImageFont, ImageTk
@@ -45,13 +46,14 @@ class OrbitMixin:
         ('日程表', '_show_schedule', 'calendar'),
         ('历史所有', '_show_table', 'list'),
         ('键盘热力图', '_show_heatmap', 'grid'),
-        ('剪贴板夹', '_toggle_clipboard', 'clip'),
-        ('琥珀', '_show_vault', 'diamond'),
+        *([('剪贴板夹', '_toggle_clipboard', 'clip'),
+           ('琥珀', '_show_vault', 'diamond')] if sys.platform == 'win32' else []),
         ('翻译', '_show_translate', 'text'),
         ('天气', '_open_weather', 'weather'),
         ('换头像', '_show_icon_menu', 'face'),
-        ('C 盘体检', '_show_disk_audit', 'disc'),
-        ('一键最小化', '_minimize_all', 'collapse'),
+        *([('C 盘体检', '_show_disk_audit', 'disc'),
+           ('一键最小化', '_minimize_all', 'collapse')]
+          if sys.platform == 'win32' else []),
         ('退出', '_shutdown_prompt', 'close'),
     )
 

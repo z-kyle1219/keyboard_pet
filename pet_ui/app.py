@@ -18,6 +18,7 @@
 对外接口保持 `from pet_ui import PetApp` 不变，UI 行为与拆分前一致。
 """
 import os
+import sys
 import tkinter as tk
 from collections import deque
 
@@ -26,10 +27,8 @@ from PIL import Image
 import config
 from logger import logger
 from pet_ui.animations import AnimationMixin
-from pet_ui.disk_ui import DiskMixin
 from pet_ui.heatmap import HeatmapMixin
 from pet_ui.icon_ui import IconMixin
-from pet_ui.minimize import MinimizeMixin
 from pet_ui.orbit_menu import OrbitMixin
 from pet_ui.popup import PopupMixin
 from pet_ui.renderer import (
@@ -40,17 +39,24 @@ from pet_ui.renderer import (
 )
 from pet_ui.schedule import ScheduleMixin
 from pet_ui.table import TableMixin
-from pet_ui.vault_ui import VaultMixin
 from pet_ui.translate_ui import TranslateMixin
-from pet_ui.clipboard_ui import ClipboardMixin
 from pet_ui.weather_popup import WeatherMixin
 from pet_ui.theme import TRANSPARENT
 
+if sys.platform == 'win32':
+    from pet_ui.disk_ui import DiskMixin
+    from pet_ui.minimize import MinimizeMixin
+    from pet_ui.vault_ui import VaultMixin
+    from pet_ui.clipboard_ui import ClipboardMixin
 
-class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
-              ScheduleMixin, WeatherMixin,
-              MinimizeMixin, DiskMixin, VaultMixin, TranslateMixin,
-              ClipboardMixin, IconMixin, OrbitMixin):
+    _PLATFORM_MIXINS = (MinimizeMixin, DiskMixin, VaultMixin, ClipboardMixin)
+else:
+    _PLATFORM_MIXINS = ()
+
+
+class _PetAppBase(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
+                  ScheduleMixin, WeatherMixin, TranslateMixin,
+                  IconMixin, OrbitMixin):
     def __init__(self, root, manager):
         self.root = root
         self.manager = manager
@@ -312,4 +318,7 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
         widget.bind('<ButtonPress-1>', self._on_press)
         widget.bind('<B1-Motion>', self._on_motion)
         widget.bind('<ButtonRelease-1>', self._on_release)
+
+
+PetApp = type('PetApp', (_PetAppBase,) + _PLATFORM_MIXINS, {})
 

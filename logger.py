@@ -7,6 +7,7 @@ import logging
 
 from config import BASE_DIR
 
+os.makedirs(BASE_DIR, exist_ok=True)
 LOG_PATH = os.path.join(BASE_DIR, 'pet.log')
 
 logger = logging.getLogger('keyboard_pet')

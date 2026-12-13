@@ -4,12 +4,10 @@
 - 用 try/except 包围关键流程，任意异常都写日志，避免程序无声消失。
 - 图标加载失败等不致命问题，记录日志后仍尝试继续运行。
 """
-import ctypes
 import sys
 import threading
 import tkinter as tk
 
-import autostart
 from tracker import CountManager
 from listener import KeyListener
 from pet_ui import PetApp
@@ -23,6 +21,7 @@ def _enable_dpi_awareness():
     必须在创建 Tk 窗口之前调用。优先用 Windows 10+ 的 per-monitor 感知。
     """
     try:
+        import ctypes
         ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PER_MONITOR_DPI_AWARE
     except Exception:
         try:
@@ -35,11 +34,13 @@ def main():
     _enable_dpi_awareness()
 
     # 默认开机自启动：每次启动把启动项校正到当前环境（幂等，失败不影响运行）
-    try:
-        if not autostart.ensure_enabled():
-            logger.warning('开机自启动写入失败（不影响本次运行）')
-    except Exception:
-        logger.exception('开机自启动启用失败（不影响本次运行）')
+    if sys.platform == 'win32':
+        import autostart
+        try:
+            if not autostart.ensure_enabled():
+                logger.warning('开机自启动写入失败（不影响本次运行）')
+        except Exception:
+            logger.exception('开机自启动启用失败（不影响本次运行）')
 
     manager = CountManager()
     key_listener = KeyListener(manager)
@@ -70,10 +71,11 @@ def main():
 
     # 剪贴板夹：轮询监听 + Ctrl+Alt+V 取用热键（面板从桌宠菜单打开）
     # 内容只在内存，退出时整栈丢弃
-    try:
-        app.start_clipboard()
-    except Exception:
-        logger.exception('剪贴板夹启动失败（不影响主流程）')
+    if sys.platform == 'win32':
+        try:
+            app.start_clipboard()
+        except Exception:
+            logger.exception('剪贴板夹启动失败（不影响主流程）')
 
     # 后台线程：天气播报
     # show 在天气线程里被调用，必须用 root.after 甩回主线程再碰界面
@@ -99,10 +101,11 @@ def main():
             app.stop_translate_hotkey()
         except Exception:
             pass
-        try:
-            app.stop_clipboard()
-        except Exception:
-            pass
+        if sys.platform == 'win32':
+            try:
+                app.stop_clipboard()
+            except Exception:
+                pass
         manager.persist()  # 退出前把当前次数落库
         logger.info('程序已退出')
 

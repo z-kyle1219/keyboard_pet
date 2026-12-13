@@ -43,6 +43,7 @@ main.py（入口，全局 try/except 兜底，退出前落库）
 - **自启动口径**：**默认开机自启动，无 UI 开关**。`main()` 启动时调 `autostart.ensure_enabled()`（幂等：启动项内容绑定当前解释器/项目路径，不一致才重写），失败只记 warning 不拖垮启动。左键入口面板不要再加自启动开关。启动项是「启动」文件夹里的 `KeyboardPet.vbs`（纯 ASCII，用 pythonw 静默跑）。
 - **头像来源与切换口径**：优先级为 `icon_state.json` 记住的那张 → `assets/clack-clack/` 默认猫 → `assets/` 根目录自动发现的本地图 → `assets/user/` 上传图；都没有才回退占位水母图。`assets/clack-clack/` 里的八只默认猫和动画属于仓库资源。**本机照片与用户上传头像不入库**，根目录照片遵循图片 gitignore，`assets/user/` 整目录 gitignore。 `config.PET_ICON` 是**运行时可变**的当前图标，改它请走 `config.set_current_icon()`（同时写状态文件），换图请走 `PetApp.change_pet_icon()`（会重载渲染，并以**底部中心**为锚点保持窗口位置——别直接调 `_load_icon()`，它内部的 `geometry` 会把桌宠弹回左上角，除非你按老位置重排）。
   - `assets/user/`：用户上传的照片，**整目录 gitignore**（与 `assets/*.png` 同一条隐私红线），`pet_icon.delete_icon()` 只允许删这里的文件。
+  - `assets/clack-clack/`：仓库提供的八只默认猫及打字/换班动画。新安装且没有状态文件时默认黑猫；已有状态选择优先保留。
   - 上传流程：`pet_icon.import_icon()` 收图（EXIF 转正 + 长边压到 800）→ 可选 AI 抠背景 → 落到 `assets/user/`。**抠图是可选依赖**（`uv sync --extra bgremove`，会拉 numpy/onnxruntime/opencv/scipy 约两三百兆），没装就静默跳过、退回原图由渲染层圆角兜底——抠图失败绝不能让「换头像」整体失败。导入必须放后台线程（首次要下模型），线程里不碰 tkinter。
   - 选图对话框**必须传 `initialdir`**（`config.pick_start_dir()`：上次选图目录 → 系统「图片」库）：不给的话 Windows 从「文档」起步，照片基本不在那儿。选完用 `config.remember_pick_dir()` 记住目录。
 - **翻译口径**：中英互译走百度翻译 API，密钥在 `.env`（`BAIDU_APPID` / `BAIDU_KEY`），不进代码。**翻译内容不落库、不写历史、不写日志**——查完即散。请求必须放后台线程（`root.after(0, ...)` 回主线程），绝不能在 UI 线程阻塞。

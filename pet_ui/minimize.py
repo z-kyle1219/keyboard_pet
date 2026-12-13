@@ -17,14 +17,16 @@
 - 其它虚拟桌面上的传统 Win32 程序不会被 cloaked 标记，也会被一并
   最小化（仅让那些桌面多出若干最小化窗口，影响可接受）。
 """
-import ctypes
 import os
-from ctypes import wintypes
+import sys
 
-from logger import logger
+if sys.platform == 'win32':
+    import ctypes
+    from ctypes import wintypes
+    from logger import logger
 
-user32 = ctypes.windll.user32
-dwmapi = ctypes.windll.dwmapi
+    user32 = ctypes.windll.user32
+    dwmapi = ctypes.windll.dwmapi
 
 # ---------- Win32 常量 ----------
 SW_MINIMIZE = 6
@@ -42,28 +44,28 @@ _SKIP_CLASSES = {
 }
 
 # ---------- 函数签名（显式声明，避免 64 位下指针截断）----------
-user32.IsWindowVisible.argtypes = [wintypes.HWND]
-user32.IsWindowVisible.restype = wintypes.BOOL
-user32.IsIconic.argtypes = [wintypes.HWND]
-user32.IsIconic.restype = wintypes.BOOL
-user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
-user32.ShowWindowAsync.restype = wintypes.BOOL
-user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-user32.GetWindowTextLengthW.restype = ctypes.c_int
-user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-user32.GetClassNameW.restype = ctypes.c_int
-user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-user32.GetWindowLongW.restype = wintypes.LONG
-user32.GetWindowThreadProcessId.argtypes = [
-    wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-dwmapi.DwmGetWindowAttribute.argtypes = [
-    wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
-dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
-
-_ENUM_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-user32.EnumWindows.argtypes = [_ENUM_PROC, wintypes.LPARAM]
-user32.EnumWindows.restype = wintypes.BOOL
+if sys.platform == 'win32':
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindowAsync.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    dwmapi.DwmGetWindowAttribute.argtypes = [
+        wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+    _ENUM_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [_ENUM_PROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
 
 
 def _class_name(hwnd):
@@ -91,6 +93,9 @@ class MinimizeMixin:
     """提供 _minimize_all：一键最小化所有可见窗口（不还原）。"""
 
     def _minimize_all(self):
+        if sys.platform != 'win32':
+            self._toast('一键最小化仅支持 Windows')
+            return
         own_pid = os.getpid()
         count = 0
 
