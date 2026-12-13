@@ -34,6 +34,8 @@ python main.py
 
 在 Windows 上运行 `packaging/build_windows.ps1 -Package installer`，
 生成带安装向导的 `dist/installer/KeyboardPet-Setup-*.exe`。
+安装版翻译优先读取 `BAIDU_APPID` 和 `BAIDU_KEY` 环境变量，也可在
+`%LOCALAPPDATA%\KeyboardPet\.env` 配置同名变量。
 需要 Windows x64、Python 3.11、uv、PyInstaller 和 Inno Setup 6。
 
 在 macOS 上运行 `bash packaging/build_macos.sh`，生成

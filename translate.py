@@ -15,16 +15,17 @@ import random
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 
 import requests
 
+from config import BASE_DIR
 from logger import logger
 
-# 自动加载同目录下的 .env（与 weather.py 保持同一约定）
+# 源码版从项目目录加载，安装版从用户数据目录加载。
 # 没有 .env 时静默跳过，仍可用系统环境变量
 try:
-    from pathlib import Path
-    _env_path = Path(__file__).with_name(".env")
+    _env_path = Path(BASE_DIR) / ".env"
     if _env_path.exists():
         for _line in _env_path.read_text(encoding="utf-8").splitlines():
             _line = _line.strip()
@@ -57,7 +58,7 @@ ENV_KEY = "BAIDU_KEY"
 _ERROR_HINTS = {
     "52001": "翻译请求超时，稍后再试",
     "52002": "翻译服务开小差了，稍后再试",
-    "52003": "APPID 或密钥不对，检查一下 .env",
+    "52003": "请检查 BAIDU_APPID 和 BAIDU_KEY",
     "54000": "内容为空，没有可翻译的文字",
     "54001": "签名错误，检查密钥是否填错",
     "54003": "免费额度用完了或请求太频繁",
@@ -173,7 +174,7 @@ def translate(text, timeout=TIMEOUT):
     if not appid or not secret:
         return TranslateResult(
             False, src=src, direction=direction,
-            error="还没配置百度翻译 APPID / 密钥（填 .env）",
+            error="请配置百度翻译环境变量 BAIDU_APPID 和 BAIDU_KEY",
         )
 
     key = (direction, src)
