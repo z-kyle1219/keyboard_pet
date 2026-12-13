@@ -7,7 +7,7 @@
 
 面板里只有鼠标和两个功能键：
     滚轮 / 单击   选中条目
-    双击          直接粘贴，面板关闭
+    双击          直接粘贴，面板保持打开
     Del           删掉选中那条
     右上角 ✕      只关面板，不粘贴（与 Esc 同义）
     右上角清空     点两下才真清（第二下需在 3 秒内）
@@ -285,7 +285,7 @@ class ClipboardMixin:
         return ok
 
     def _clip_use(self, index=None):
-        """面板里取用：写回剪贴板 → 关面板 → 还焦点 → 直接粘贴。"""
+        """写回剪贴板并向原窗口粘贴，面板保持打开。"""
         stack = getattr(self, '_clip_stack', None)
         if stack is None:
             return
@@ -299,9 +299,7 @@ class ClipboardMixin:
             return
         where = self._clip_batch_label(index)
         what = '图片' if item.is_image else f'{item.chars} 字'
-        # 面板自己占着前台，先记下要还回去的窗口，再关掉它
         prev = getattr(self, '_clip_prev_hwnd', 0)
-        self._close_clipboard()
         self._clip_deliver(prev, f'{where}已选中（{what}）')
 
     def _clip_use_next(self):
@@ -325,12 +323,11 @@ class ClipboardMixin:
             return
         self._clip_round_done = getattr(self, '_clip_round_done', 0) + 1
         total = getattr(self, '_clip_round_total', 0) or len(stack)
-        # 面板开着时它也占着前台，先关掉，稍后把焦点还给之前的窗口
+        # 面板开着时将焦点还给之前的窗口。
         prev = 0
         win = getattr(self, '_clip_win', None)
         if win is not None:
             prev = getattr(self, '_clip_prev_hwnd', 0)
-            self._close_clipboard()
         self._clip_deliver(prev, f'第 {self._clip_round_done}/{total} 条')
 
     # ======================================================
