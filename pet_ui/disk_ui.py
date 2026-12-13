@@ -23,12 +23,12 @@ import disk_audit
 from logger import logger
 from pet_ui.theme import TEXT_DARK, TEXT_MUTED
 
-# 五级配色：A 绿（放心）/ B 金（想一下）/ C 灰（自己判断）/ D 蓝（只能搬或关）
+# 五级配色：A 绿（放心）/ B 金（想一下）/ C 灰（看线索定）/ D 蓝（只能搬或关）
 # E 用深灰：它不是「危险」，而是「不归你管」——系统本体和已装软件。
 LEVEL_COLORS = {'A': '#1d9e75', 'B': '#b5790b', 'C': '#8a8a8a',
                 'D': '#2f6fb5', 'E': '#5a6478'}
 LEVEL_TEXT = {'A': 'A 随时可删', 'B': 'B 删了要重建',
-              'C': 'C 自己判断', 'D': 'D 只能搬或关',
+              'C': 'C 看线索定', 'D': 'D 只能搬或关',
               'E': 'E 动不得'}
 
 POLL_MS = 120          # 队列轮询间隔
@@ -432,8 +432,29 @@ class DiskMixin:
                 state='normal' if has_map else 'disabled')
         except Exception:
             logger.exception('C 盘体检收尾统计失败')
+        # 归属/覆盖率那两行会换行，扫完也得跟着长一次
+        self._disk_fit_height()
 
     # ---------- 交互 ----------
+    def _disk_fit_height(self):
+        """让窗口高度跟着详情文字走。
+
+        窗口尺寸只在创建时量过一次的话：创建时详情区是空的，
+        选中一条证据有四五行的项，底部按钮就被挤出可视区了。
+        宽度不动（表格是固定宽），只调高度，并夹在屏幕内。
+        """
+        win = getattr(self, '_disk_win', None)
+        if win is None:
+            return
+        try:
+            win.update_idletasks()
+            need = win.winfo_reqheight()
+            width = win.winfo_width() or win.winfo_reqwidth()
+            limit = max(320, win.winfo_screenheight() - 80)
+            win.geometry(f'{width}x{min(need, limit)}')
+        except Exception:
+            logger.exception('C 盘体检窗口高度自适应失败')
+
     def _disk_selected_item(self):
         tree = getattr(self, '_disk_tree', None)
         if tree is None:
@@ -464,6 +485,7 @@ class DiskMixin:
         if item.get('advice'):
             lines.append('→ ' + item['advice'])
         self._disk_evidence_label.config(text='\n'.join(lines))
+        self._disk_fit_height()
 
     def _disk_open_selected(self):
         """把用户送到资源管理器——真正动手的地方在他自己手上。"""
