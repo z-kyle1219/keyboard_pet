@@ -11,7 +11,7 @@
 - TableMixin      历史表格
 - MinimizeMixin   一键最小化
 - DiskMixin       C 盘体检（只读：识别 + 报路径，不删不动）
-- VaultMixin      琥珀（密码存储：搜索 + 解密显示）
+- VaultMixin      琥珀（密码存储：列表全部条目 + 单击解密显示）
 - TranslateMixin  翻译（热键快译 + 输入框）
 - ClipboardMixin  剪贴板夹（栈：最新在前，选中即粘贴）
 
@@ -95,7 +95,7 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
         self._disk_seen = set()     # 路径去重
         self._disk_queue = None     # 后台扫描 → 主线程的队列
         # ---------- 琥珀（密码存储）----------
-        self._vault_win = None      # 琥珀搜索窗口
+        self._vault_win = None      # 琥珀窗口（条目列表 + 单击看密码）
         self._reveal_win = None     # 密码明文显示气泡（自动清屏）
         self._reveal_after_ids = []
         self._vault_w = 380         # 琥珀窗口尺寸缓存（拖拽跟随用）
@@ -212,7 +212,7 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
         # 让左键入口面板跟随桌宠
         if getattr(self, '_orbit_win', None) is not None:
             self._place_orbit_menu()
-        # 让琥珀搜索窗口跟随桌宠
+        # 让琥珀窗口跟随桌宠
         if getattr(self, '_vault_win', None) is not None:
             self._place_vault_win()
         # 让密码显示气泡跟随桌宠

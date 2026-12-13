@@ -1,12 +1,12 @@
-"""琥珀：密码存储界面 —— 搜索窗口 + 模糊匹配列表 + 点击解密显示 + 自动清屏。
+"""琥珀：密码存储界面 —— 密码库窗口 + 模糊匹配列表 + 双击解密显示 + 自动清屏。
 
 （名字取自「琥珀把东西封存起来」的意象：别人看得到密文，但打不开。）
 
 流程（用户定稿）：
-    录入(手动) → 加密落库 → 桌宠右键 → 搜索框 + 模糊匹配
-    → 选中 → 解密显示 → 自动清屏
+    录入(手动) → 加密落库 → 桌宠菜单 → 列出全部条目 + 可选过滤
+    → 单击选中 → 双击解密显示 → 自动清屏
 
-支持的操作：新增 / 编辑（密码留空即不改）/ 删除 / 显示密码。
+支持的操作：新增 / 编辑（密码留空即不改）/ 删除 / 双击看密码。
 
 设计要点：
 - 作为 Mixin 混入 PetApp（与 popup.py / schedule.py 同套路）。
@@ -14,18 +14,25 @@
   避免 Windows 闪一下默认浅色空壳（沿用 schedule.py 的做法）。
 - 搜索走 vault_search（归一化 + 加权打分），支持 github/GitHub、
   半截词、别名（aliases）命中。
-- 密码**只在点击「显示」时**才解密，明文只短暂显示在一个只读框里，
-  到点自动清空并关闭；不写日志、不进列表。
+- 密码**只在双击条目时**才解密，明文只短暂显示在一个
+  只读框里，到点自动清空并关闭；不写日志、不进列表。
 - **跟随桌宠**：搜索窗口与密码气泡都通过 `_place_vault_win()` /
   `_place_reveal_win()` 按桌宠当前位置重算，拖拽桌宠时一起移动
   （与天气卡片 `_place_weather_win` 同一套机制）。
-- **搜索驱动（隐私）**：窗口默认不铺任何条目名，只有搜索框；
-  **必须输入关键词才检索**，查什么名字才出什么结果。避免把全部
-  账号清单直接晾在屏幕上。
+- **打开即列全部（用户改定）**：窗口一打开就把所有条目的**名称**列出来，
+  不再要求先输关键词。早期版本是「空词不铺列表」的搜索驱动，实际用下来
+  每查一次都得先想起名字，比直接看列表更慢。
+  搜索框保留，但降级为**可选过滤**（条目多时缩小范围），不再是必经一步。
+- **单击选中、双击显示**：单击只在列表里确认「要操作的是哪一条」，
+  **不揭露任何内容**；只有**双击**才解密——不设「显示密码」按钮、不绑回车，
+  全窗口只留这一条揭密路径。手滑点错一下不会把明文晾在屏幕上。
+  暴露面说明：打开窗口即等于把所有账号名摊在屏幕上（截图/投屏会带出去），
+  密码仍需双击才解密、12 秒后自动清屏——这是本机单人使用下的取舍。
 - 配色：搜索窗口沿用 theme 深空霓虹（UI_THEME）；
   **密码展示气泡另用「玄墨极简」专属配色**（INK_*），
   与左键「今日战报」的锡金国潮刻意分开。
 """
+import time
 import tkinter as tk
 
 import db_vault
@@ -52,8 +59,15 @@ from pet_ui.theme import (
 # 明文自动清屏倒计时（秒）：到点清空显示并关闭密码气泡
 #
 # 字段（用户定稿）：名称/密码必填，网址/备注选填。
-# 条目选中后，「显示密码」气泡会同时展示 名称 + 网址 + 备注 + 密码。
+# 条目被双击后，密码气泡会同时展示 名称 + 网址 + 备注 + 密码。
 REVEAL_SECONDS = 12
+
+# 列表最多长到几行：再多的条目靠滚动，不然一个密码本能把半个屏幕占满。
+LIST_MAX_ROWS = 18
+
+# 同一条目在这个时间窗内连点，只弹一次气泡。双击会先到两次单击事件，
+# 没有它就会「建好—拆掉—再建」，肉眼是闪一下。
+REVEAL_DEBOUNCE = 0.4
 
 # 玄墨极简配色（玄墨卡片）已上移到 theme.py，由琥珀与翻译共用。
 # 左键展示 MVP 键仍走 popup.py 的锡金风格，互不影响。
@@ -128,18 +142,15 @@ class VaultMixin:
         vsb = tk.Scrollbar(list_frame, command=self._vault_list.yview)
         vsb.pack(side='right', fill='y')
         self._vault_list.config(yscrollcommand=vsb.set)
-        # 双击 = 显示密码（单击只选中，不揭露任何内容）
-        self._vault_list.bind('<Double-Button-1>', lambda e: self._on_vault_reveal())
-        self._vault_list.bind('<Return>', lambda e: self._on_vault_reveal())
+        # 单击 = 选中（确认要操作哪一条），双击 = 显示它的密码。
+        # 单击不出密码：手滑点错一下不至于把明文晾在屏幕上。
+        # 揭密只有「双击」这一个入口——不设按钮、不绑回车，避免多一条路径。
+        self._vault_list.bind('<ButtonRelease-1>', self._on_vault_click)
+        self._vault_list.bind('<Double-Button-1>', self._on_vault_double)
 
         # ---- 按钮区 ----
         btns = tk.Frame(top, bg=UI_BG)
         btns.pack(fill='x', padx=16, pady=(0, 14))
-        tk.Button(
-            btns, text='显示密码', command=self._on_vault_reveal,
-            font=('Microsoft YaHei UI', 11), bg=ACC_TODAY, fg='#06121a',
-            relief='flat', bd=0, padx=14, activebackground=ACC_TODAY,
-        ).pack(side='left')
         tk.Button(
             btns, text='新增', command=self._on_vault_add,
             font=('Microsoft YaHei UI', 11), bg=UI_BG, fg=UI_TEXT,
@@ -276,15 +287,20 @@ class VaultMixin:
 
     # ---------- 列表刷新 ----------
     def _vault_build_rows(self):
-        """按当前搜索词取「命中记录」列表。
+        """按当前搜索词取记录列表。
 
-        **必须有关键词才检索**：空词返回空列表，窗口打开时不铺任何条目名，
-        避免把全部账号清单晾在屏幕上。查什么名字才出什么结果。
+        空词返回**全部条目**（按名称升序）——这是用户改定的交互：打开就看到
+        所有条目，单击即看密码。早期是「空词不铺列表」，用下来发现每查一次
+        都得先想起名字，比直接看列表更慢。
+
+        有关键词时仍走 vault_search 的模糊匹配（归一化 + 加权打分），
+        所以半截词、大小写、连字符、网址域名这些照样能命中。
         """
         q = self._vault_query.get().strip()
+        rows = db_vault.list_accounts()
         if not q:
-            return []
-        return vault_search.search(q, db_vault.list_accounts())
+            return rows
+        return vault_search.search(q, rows)
 
     def _vault_refresh(self):
         """重画结果列表（搜索词改变 / 数据变化后调用）。"""
@@ -294,20 +310,45 @@ class VaultMixin:
         rows = self._vault_build_rows()
         self._vault_rows = rows
         self._vault_list.delete(0, 'end')
-        # 结果行只显示条目名（登录账号/网址等细节留给「显示密码」气泡），
+        # 结果行只显示条目名（登录账号/网址等细节留给密码气泡），
         # 降低无关信息在屏幕上的暴露面。
         for r in rows:
             self._vault_list.insert('end', r['name'])
+        self._vault_fit_list(len(rows))
         total = db_vault.count_accounts()
-        if not q:
-            hint = f'共 {total} 条 · 输入关键词开始检索' if total \
-                else '还没有条目，点「新增」录一条'
+        if not rows:
+            hint = '还没有条目，点「新增」录一条' if not total \
+                else f'没有匹配「{q}」的条目（共 {total} 条）'
             self._vault_count_label.config(text=hint)
-        elif not rows:
-            self._vault_count_label.config(text=f'未找到匹配项（共 {total} 条）')
-        else:
+        elif q:
             self._vault_count_label.config(
                 text=f'匹配 {len(rows)}/{total} 条')
+        else:
+            self._vault_count_label.config(text=f'共 {total} 条')
+
+    def _vault_fit_list(self, count):
+        """按条目数调列表高度，并同步窗口尺寸。
+
+        条目少时不留一大片空白，多时也不至于只露八行就让人滚。
+        只在高度真的变了才重算并重定位，否则每敲一个字窗口都跳一下。
+        """
+        lb = getattr(self, '_vault_list', None)
+        if lb is None:
+            return
+        want = max(4, min(count, LIST_MAX_ROWS))
+        try:
+            if int(lb.cget('height')) == want:
+                return
+            lb.config(height=want)
+        except Exception:
+            return
+        try:
+            self._vault_win.update_idletasks()
+            self._vault_w = max(self._vault_win.winfo_reqwidth(), 380)
+            self._vault_h = self._vault_win.winfo_reqheight()
+            self._place_vault_win()
+        except Exception:
+            pass
 
     def _vault_ui_ready(self):
         win = getattr(self, '_vault_win', None)
@@ -328,12 +369,63 @@ class VaultMixin:
         return None
 
     # ---------- 动作 ----------
+    def _vault_row_at(self, y):
+        """把鼠标纵坐标换算成行号；点在两行之间的空白处返回 None。
+
+        Listbox 的 nearest() 在空白处也会指向最近的一行，直接用会让
+        「点空白」变成「点了离得最近的那条」，所以再用 bbox 校验一次。
+        """
+        lb = getattr(self, '_vault_list', None)
+        rows = getattr(self, '_vault_rows', [])
+        if lb is None or not rows:
+            return None
+        idx = lb.nearest(y)
+        if not (0 <= idx < len(rows)):
+            return None
+        box = lb.bbox(idx)
+        if not box:
+            return None
+        top_y, height = box[1], box[3]
+        if not (top_y <= y <= top_y + height):
+            return None
+        return idx
+
+    def _vault_select_row(self, idx):
+        """把某行设为选中。已经是选中状态就不动，免得白清一遍高亮。"""
+        lb = getattr(self, '_vault_list', None)
+        if lb is None or idx is None:
+            return
+        if lb.curselection() != (idx,):
+            lb.selection_clear(0, 'end')
+            lb.selection_set(idx)
+
+    def _on_vault_click(self, event):
+        """单击 = 确认选中这一条，只选中、不揭露任何内容。"""
+        self._vault_select_row(self._vault_row_at(event.y))
+
+    def _on_vault_double(self, event):
+        """双击 = 选中并显示该条目的密码。"""
+        idx = self._vault_row_at(event.y)
+        if idx is None:
+            return
+        self._vault_select_row(idx)
+        self._on_vault_reveal()
+
     def _on_vault_reveal(self):
         """显示选中条目的密码：解密 → 只读显示 → 自动清屏。"""
         rec = self._vault_selected()
         if rec is None:
             self._toast('先选中一条记录')
             return
+        # 同一条目被极短时间里重复触发（连点、回车连按）只认第一次，
+        # 否则气泡会「建好—拆掉—再建」闪一下。
+        now = time.monotonic()
+        if (getattr(self, '_reveal_last_id', None) == rec['id']
+                and now - getattr(self, '_reveal_last_at', 0.0) < REVEAL_DEBOUNCE
+                and self._reveal_exists()):
+            return
+        self._reveal_last_id = rec['id']
+        self._reveal_last_at = now
         try:
             plain = vault_crypto.decrypt(rec['password_enc'])
         except Exception:
