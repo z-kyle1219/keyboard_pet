@@ -469,6 +469,115 @@ def test_ledger_line_without_numbers():
     assert disk_audit.ledger_line(None) == ''
 
 
+# ---------------------------------------------------------------- 结果缓存
+_NOW = 1_700_000_000
+
+
+def _cache(free, age=0, items=None):
+    return {
+        'version': 1,
+        'scanned_at': _NOW - age,
+        'items': [{'path': 'C:/x', 'name': 'X', 'size': 1, 'level': 'A'}]
+                 if items is None else items,
+        'free': free,
+    }
+
+
+def test_cache_missing_when_absent_or_empty():
+    assert disk_audit.cache_freshness(None, 100, now=_NOW) == \
+        (False, 'missing')
+    assert disk_audit.cache_freshness({}, 100, now=_NOW) == \
+        (False, 'missing')
+    assert disk_audit.cache_freshness(_cache(100, items=[]), 100,
+                                      now=_NOW) == (False, 'missing')
+
+
+def test_cache_fresh_when_space_and_time_both_hold():
+    ok, reason = disk_audit.cache_freshness(_cache(100), 100, now=_NOW)
+    assert ok is True
+    assert reason == 'fresh'
+
+
+def test_cache_stale_when_free_space_moved_enough():
+    """空间差到 1GB 就重扫——这是主判据，不是时间。"""
+    tol = disk_audit.CACHE_FREE_TOLERANCE
+    ok, reason = disk_audit.cache_freshness(_cache(100), 100 + tol, now=_NOW)
+    assert ok is False
+    assert reason == 'space_changed'
+
+
+def test_cache_tolerates_small_space_noise():
+    """NTFS 元数据会让剩余空间几百 MB 内微动，不能因此每次都判脏。"""
+    tol = disk_audit.CACHE_FREE_TOLERANCE
+    ok, _ = disk_audit.cache_freshness(_cache(100), 100 + tol - 1, now=_NOW)
+    assert ok is True
+    ok, _ = disk_audit.cache_freshness(_cache(100), 100 - (tol - 1), now=_NOW)
+    assert ok is True
+
+
+def test_cache_expires_on_age_even_without_space_change():
+    """慢慢涨的东西会绕过空间判据，所以还需要时间兜底。"""
+    old = _cache(100, age=disk_audit.CACHE_MAX_AGE)
+    assert disk_audit.cache_freshness(old, 100, now=_NOW) == \
+        (False, 'expired')
+
+
+def test_cache_reports_space_before_time():
+    """两个条件都脏时，说「空间变了」——它才是用户能理解的那句。"""
+    both = _cache(100, age=disk_audit.CACHE_MAX_AGE)
+    ok, reason = disk_audit.cache_freshness(
+        both, 100 + disk_audit.CACHE_FREE_TOLERANCE, now=_NOW)
+    assert ok is False
+    assert reason == 'space_changed'
+
+
+def test_cache_unknown_free_falls_back_to_time():
+    """读不到剩余空间时不能瞎判，只能靠时间。"""
+    assert disk_audit.cache_freshness(_cache(None), 100, now=_NOW)[0] is True
+    assert disk_audit.cache_freshness(_cache(100), None, now=_NOW)[0] is True
+
+
+def test_save_and_load_cache_roundtrip(tmp_path):
+    path = tmp_path / 'cache.json'
+    result = {
+        'root': 'C:/', 'total': 300, 'used': 245, 'free': 55,
+        'health': {'pct': 0.18, 'label': '关注'},
+        'items': [{'path': 'C:/a', 'name': 'A', 'size': None, 'level': 'C',
+                   'what': 'w', 'advice': 'ad', 'evidence': ['e'],
+                   'group': 'cache', 'action': 'judge'}],
+        'off_drive': [], 'level_bytes': {'C': 0},
+        'group_bytes': {'cache': 0}, 'truncated': True,
+    }
+    assert disk_audit.save_cache(result, str(path)) is True
+    loaded = disk_audit.load_cache(str(path))
+    assert loaded['free'] == 55
+    assert loaded['truncated'] is True
+    assert loaded['items'][0]['size'] is None      # 「没量到」不能变成 0
+    assert loaded['items'][0]['evidence'] == ['e']
+
+
+def test_load_cache_ignores_broken_file(tmp_path):
+    path = tmp_path / 'bad.json'
+    path.write_text('{ not json', encoding='utf-8')
+    assert disk_audit.load_cache(str(path)) is None
+    path.write_text('{"version": 99, "items": [{}], "scanned_at": 1}',
+                    encoding='utf-8')
+    assert disk_audit.load_cache(str(path)) is None
+    assert disk_audit.load_cache(str(tmp_path / 'nope.json')) is None
+
+
+def test_save_cache_survives_unwritable_path(tmp_path):
+    """缓存写不进去只是少个加速，不能让体检失败。"""
+    bad = tmp_path / 'no_such_dir' / 'cache.json'
+    assert disk_audit.save_cache({'items': []}, str(bad)) is False
+
+
+def test_cache_time_text():
+    assert disk_audit.cache_time_text({'scanned_at': _NOW})
+    assert disk_audit.cache_time_text({}) == ''
+    assert disk_audit.cache_time_text(None) == ''
+
+
 # ---------------------------------------------------------------- 汇总
 def test_summary_line_mentions_levels_and_free():
     result = {

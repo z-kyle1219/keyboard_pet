@@ -11,6 +11,7 @@
 为什么不做成"一键清理"：删错了的代价不可逆，而这个工具既没有签名、
 也不该承担这种责任。把判断依据摆清楚，比替用户按下按钮更有价值。
 """
+import datetime
 import os
 import queue
 import subprocess
@@ -179,7 +180,7 @@ class DiskMixin:
             padx=12, pady=4, cursor='hand2',
         ).pack(side='right', padx=(8, 0))
         tk.Button(
-            footer, text='重新扫描', command=self._disk_restart,
+            footer, text='重新扫描', command=lambda: self._disk_restart(True),
             font=('Microsoft YaHei UI', 9), relief='flat',
             bg='#eef0f3', fg=TEXT_DARK, activebackground='#e2e5ea',
             padx=12, pady=4, cursor='hand2',
@@ -211,17 +212,9 @@ class DiskMixin:
         self._disk_restart()
 
     # ---------- 扫描 ----------
-    def _disk_restart(self):
-        """清空列表并重新扫描（后台线程）。"""
-        tree = getattr(self, '_disk_tree', None)
-        if tree is None:
-            return
-        try:
-            if not tree.winfo_exists():
-                return
-        except Exception:
-            return
-
+    def _disk_clear(self):
+        """清空表格与详情区，回到「什么都没显示」的状态。"""
+        tree = self._disk_tree
         for iid in tree.get_children():
             tree.delete(iid)
         self._disk_items = []
@@ -234,8 +227,49 @@ class DiskMixin:
         except Exception:
             pass
 
-        # 剩余空间先读一次，扫描还没开始用户就能看到数字
+    def _disk_restart(self, force=False):
+        """扫描入口。force=True 只给「重新扫描」按钮用。
+
+        不 force 时先问一次缓存：盘上没进没出，结论就还成立，没必要
+        让用户为了一个没变的数字干等十几秒。判定只看剩余空间，不看
+        时间——时间只是兜底，空间才是「有没有变化」的真实证据。
+        """
+        tree = getattr(self, '_disk_tree', None)
+        if tree is None:
+            return
+        try:
+            if not tree.winfo_exists():
+                return
+        except Exception:
+            return
+
+        self._disk_clear()
+
+        # 剩余空间每次都实读：它比缓存新，而且正是拿它做脏检查的那个量
         usage = disk_audit.disk_usage()
+        free_now = usage[2] if usage else None
+
+        if not force:
+            cached = disk_audit.load_cache()
+            ok, reason = disk_audit.cache_freshness(cached, free_now)
+            if cached and ok:
+                # 列表用缓存的，容量和健康档位用实时值：
+                # 用户看到的数字永远不旧，省下的只是那份大户名单的等待。
+                if usage:
+                    cached.update({
+                        'total': usage[0],
+                        'used': usage[1],
+                        'free': usage[2],
+                        'health': disk_audit.disk_health(usage[0], usage[2]),
+                    })
+                self._disk_show_result(
+                    cached,
+                    clock=disk_audit.cache_time_text(cached),
+                    note=disk_audit.CACHE_REASON_TEXT.get(reason, ''),
+                )
+                return
+
+        # 剩余空间先读一次，扫描还没开始用户就能看到数字
         if usage:
             self._disk_free_label.config(
                 text=f'剩余 {disk_audit.format_size(usage[2])}'
@@ -309,20 +343,28 @@ class DiskMixin:
         )
 
     def _disk_finish(self, result):
-        """扫描收尾：按体积重排一遍，再给一句总结。"""
+        """扫描收尾：重排、给总结，并把结果存下来供下次秒开。"""
         self._disk_queue = None
-        tree = self._disk_tree
         try:
-            if not tree.winfo_exists():
+            if not self._disk_tree.winfo_exists():
                 return
         except Exception:
             return
 
+        clock = datetime.datetime.now().strftime('%H:%M')
+        self._disk_show_result(result, clock=clock)
+        # 存盘失败只记日志，不抛：缓存是加速手段，不能反过来拖垮体检
+        if not disk_audit.save_cache(result):
+            logger.warning('C 盘体检结果缓存写入失败（不影响本次结果）')
+
+    def _disk_fill_table(self, items):
+        """按体积重排后铺进表格。"""
+        tree = self._disk_tree
         for iid in tree.get_children():
             tree.delete(iid)
-        ordered = sorted(self._disk_items, key=lambda x: (x['size'] or 0),
-                         reverse=True)
+        ordered = sorted(items, key=lambda x: (x['size'] or 0), reverse=True)
         self._disk_items = ordered
+        self._disk_seen = {it.get('path') for it in ordered if it.get('path')}
         for index, item in enumerate(ordered, start=1):
             tags = (item['level'], 'odd' if index % 2 else 'even')
             tree.insert(
@@ -334,15 +376,28 @@ class DiskMixin:
                 tags=tags,
             )
 
+    def _disk_show_result(self, result, clock='', note=''):
+        """把一份完整结果铺到界面上：缓存命中和扫描收尾走同一条路。
+
+        两条路铺出来的东西必须一模一样，否则用户会觉得「缓存那次看到的
+        和真扫那次不一样」，反而更不信这个数字。
+        """
+        items = result.get('items') or self._disk_items or []
+        self._disk_fill_table(items)
         try:
             letter = disk_audit.summary_line(result)
             if result.get('truncated'):
                 letter += '（扫描超出时间预算，结果不完整）'
+            if note:
+                letter += f' · {note}'
             self._disk_status.config(text=letter)
             if result.get('free') is not None:
+                text = f'剩余 {disk_audit.format_size(result["free"])}'
+                if result.get('total'):
+                    text += f' / {disk_audit.format_size(result["total"])}'
+                # 扫描时间钉在容量旁边：数字越旧越要让人一眼看见
                 self._disk_free_label.config(
-                    text=f'剩余 {disk_audit.format_size(result["free"])}'
-                         f' / {disk_audit.format_size(result["total"])}')
+                    text=text + (f' · {clock} 扫描' if clock else ''))
             self._disk_result = result
             group_text = disk_audit.group_line(result)
             self._disk_group_label.config(

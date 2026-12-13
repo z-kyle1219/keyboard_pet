@@ -53,6 +53,10 @@ config.json
 app_stats.json
 app_stats.json.tmp
 
+# C 盘体检结果缓存（运行时生成，含本地路径与体积；不入库）
+disk_cache.json
+disk_cache.json.tmp
+
 # exe 别名表：首次运行由 app_aliases.py 的 DEFAULT_ALIASES 导出，
 # 用户可在本地增补。真正的默认表在代码里，此文件不入库。
 app_aliases.json

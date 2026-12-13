@@ -21,6 +21,7 @@
 """
 import ctypes
 import datetime
+import json
 import os
 import shutil
 import time
@@ -34,6 +35,23 @@ DEPTH_LIMIT = 5                    # 模式扫描最大深度
 SYSTEM_ITEM_BUDGET = 6.0           # 系统目录单项上限：实测 <1s，留足余量给慢机器
 BIG_FILE_THRESHOLD = 500 * 1024 * 1024   # 大文件门槛（500MB）
 BIG_FILE_LIMIT = 30                # 大文件最多列几项
+
+# ---------- 结果缓存 ----------
+# 缓存的问题从来不是「旧」，是「旧而你不知道」。
+# 所以判据不看时间，看剩余空间：盘上没进没出，上次的结论就还成立。
+# 读一次剩余空间是微秒级，扫一遍是十几秒——用前者给后者做脏检查。
+CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          'disk_cache.json')
+CACHE_MAX_AGE = 6 * 3600            # 时间兜底：慢慢涨的东西会绕过空间判据
+# 差 1GB 以内算没变。再小就没意义了：NTFS 的日志、索引、Defender 活动
+# 会让剩余空间在几百 MB 内持续微动，阈值设太小等于每次都判脏，缓存白做。
+CACHE_FREE_TOLERANCE = 1024 ** 3
+CACHE_REASON_TEXT = {
+    'missing': '还没有扫描记录',
+    'space_changed': '剩余空间有变化',
+    'expired': '距上次扫描太久',
+    'fresh': '剩余空间没动',
+}
 
 FILE_ATTRIBUTE_DIRECTORY = 0x10
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
@@ -1332,6 +1350,97 @@ def ledger_line(result, actions=None, today=None):
 
     parts.append(f'动作 {actions or "未记录"}')
     return ' | '.join(parts)
+
+
+# ============================================================
+# 结果缓存：让「点开」不再等于「等十几秒」
+# ============================================================
+def save_cache(result, path=None):
+    """把这次体检结果落盘，供下次点开秒显。
+
+    只存渲染要用的字段。落盘失败返回 False 而不抛——缓存只是个加速手段，
+    写不进去大不了重扫一遍，不能因为它把体检搞挂。
+    """
+    if not result:
+        return False
+    path = path or CACHE_PATH
+    payload = {
+        'version': 1,
+        'scanned_at': time.time(),
+        'root': result.get('root'),
+        'total': result.get('total'),
+        'used': result.get('used'),
+        'free': result.get('free'),
+        'health': result.get('health'),
+        'level_bytes': result.get('level_bytes'),
+        'group_bytes': result.get('group_bytes'),
+        'off_drive': result.get('off_drive') or [],
+        'truncated': bool(result.get('truncated')),
+        'items': result.get('items') or [],
+    }
+    tmp = path + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp, path)       # 先写临时再换，断电不会留半个文件
+        return True
+    except (OSError, TypeError, ValueError):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def load_cache(path=None):
+    """读上次结果。没有、损坏、格式版本对不上，一律返回 None（当没缓存）。"""
+    path = path or CACHE_PATH
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get('version') != 1:
+        return None
+    if not data.get('items') or not data.get('scanned_at'):
+        return None
+    return data
+
+
+def cache_freshness(cache, free_now=None, now=None, max_age=None,
+                    tolerance=None):
+    """这份缓存还能不能直接用？返回 (可用, 原因)。
+
+    先看有没有，再看空间，最后看时间兜底。空间判据是主判据而不是时间——
+    用户不问「这数字是什么时候的」，只问「它对不对」，而空间变化正是
+    「它可能不对」的唯一廉价证据。
+
+    free_now / now 由调用方注入，测试才好控。
+    """
+    if not cache or not cache.get('items'):
+        return False, 'missing'
+    now = time.time() if now is None else now
+    max_age = CACHE_MAX_AGE if max_age is None else max_age
+    tolerance = CACHE_FREE_TOLERANCE if tolerance is None else tolerance
+
+    cached_free = cache.get('free')
+    if free_now is not None and cached_free is not None:
+        if abs(free_now - cached_free) >= tolerance:
+            return False, 'space_changed'
+    if now - (cache.get('scanned_at') or 0) >= max_age:
+        return False, 'expired'
+    return True, 'fresh'
+
+
+def cache_time_text(cache):
+    """把缓存里的时间戳转成「14:05」，状态栏用。无缓存返回空串。"""
+    ts = (cache or {}).get('scanned_at')
+    if not ts:
+        return ''
+    try:
+        return datetime.datetime.fromtimestamp(ts).strftime('%H:%M')
+    except (OSError, ValueError, OverflowError):
+        return ''
 
 
 # ============================================================
