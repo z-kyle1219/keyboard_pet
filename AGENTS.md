@@ -22,6 +22,10 @@ listener.py（pynput 全局键盘监听，仅键盘）
   ↳ vault_crypto.py（Windows DPAPI 加解密）+ vault_search.py（模糊匹配，纯函数）
 scheduler.py（后台线程：24:00 跨天刷新 + 每 20s 落库）
 translate.py（翻译：百度翻译 API，纯逻辑 + 内存缓存，不落库）
+clipboard_stack.py（剪贴板夹：纯逻辑栈，新→旧，时间可注入）
+  ↳ clipboard_watch.py（轮询序列号 + 读写文本/DIB + 隐私标记）
+  ↳ clipboard_paste.py（自动粘贴：等修饰键松开 + 还焦点 + 防污染统计）
+  ↳ pet_ui/clipboard_ui.py（ClipboardMixin：面板 + Ctrl+Alt+V）
 autostart.py（开机自启动：默认开启，ensure_enabled() 幂等校正启动项 VBS）
 pet_ui/（界面包，各模块通过 Mixin 混入 PetApp）
 main.py（入口，全局 try/except 兜底，退出前落库）
@@ -39,6 +43,7 @@ main.py（入口，全局 try/except 兜底，退出前落库）
 - **自启动口径**：**默认开机自启动，无 UI 开关**。`main()` 启动时调 `autostart.ensure_enabled()`（幂等：启动项内容绑定当前解释器/项目路径，不一致才重写），失败只记 warning 不拖垮启动。左键入口面板不要再加自启动开关。启动项是「启动」文件夹里的 `KeyboardPet.vbs`（纯 ASCII，用 pythonw 静默跑）。
 - **图标来源**：唯一真相是 `assets/`。`config.PET_ICON` 在导入时由 `find_icon()` 自动发现（优先带透明通道的 PNG）。换图只需替换 `assets/` 里的图片并重启，无配置文件、无运行时图标路径。
 - **翻译口径**：中英互译走百度翻译 API，密钥在 `.env`（`BAIDU_APPID` / `BAIDU_KEY`），不进代码。**翻译内容不落库、不写历史、不写日志**——查完即散。请求必须放后台线程（`root.after(0, ...)` 回主线程），绝不能在 UI 线程阻塞。
+- **剪贴板夹口径**：**只存内存、退出即散**，不落库、不写日志（剪贴板里会流过密码/验证码，而本项目自带密码库）。**文本/图片/混合统一后进先出**：取用永远从最新那条开始，条目取过不消失。**全局只留 `Ctrl+Alt+V` 一个热键**，面板只从桌宠菜单打开，面板内只认鼠标（滚轮/单击选、双击粘、行尾垃圾桶、右上角清空要两下）。不要给「打开面板」再加热键，也不要加低级键盘钩子拦 `Ctrl+V`——那会打断所有人正常的粘贴。
 
 ## 坑（真踩过的，别重犯）
 
@@ -46,6 +51,8 @@ main.py（入口，全局 try/except 兜底，退出前落库）
 - **柔边阴影**：用多层同心椭圆模拟，不要用渐变/模糊（渲染不了）。
 - **高分屏模糊**：窗口创建前必须先 `SetProcessDpiAwareness(2)`（per-monitor），否则文字糊成像素块。
 - **图标**：优先带 alpha 通道的 PNG；无透明图时走「居中裁切 + 圆角遮罩 + 边缘羽化」兜底，避免矩形生硬。
+- **自动粘贴的三个坑**：① `Ctrl+Alt+V` 触发时修饰键还按着，直接发 `Ctrl+V` 会变成 `Ctrl+Alt+V`（Word 里是「选择性粘贴」）——必须等修饰键全松开；② `SetForegroundWindow` 会静默失败，返回成功不等于真的换过去了，必须用 `GetForegroundWindow` 复核；③ pynput 模拟的按键会被自己的全局监听数进去，发送前要 `CountManager.mute()` 开静默窗口（否则一次粘贴凭空 +4 次击键）。
+- **焦点不能靠「打开那一刻」记**：面板从桌宠菜单打开时，前台已经是桌宠自己。所以 `clipboard_ui` 用后台线程每 0.4s 记录「最近一个外来前台窗口」，并且发送前再验一次——**绝不在桌宠自己的窗口里打字**，拿不到焦点就只提示、不硬发。
 
 ## 红线（Never）
 
