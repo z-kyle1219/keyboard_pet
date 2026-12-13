@@ -1,30 +1,23 @@
-"""气泡系统：鎏金国潮卡片（玄黑底 + 描金 + 朱红）、MVP 徽章、冠军登场特效。
+"""气泡系统：鎏金国潮提示卡片（玄黑底 + 双层描金外框）+ 关机提醒气泡。
 
-2026-10-20 改版（方案 2 · 鎏金国潮 gold）：
-- 卡片由白底浅灰描边改为玄黑底 + 双层描金外框，配顶部烫金标题。
-- 冠军徽章改直角金/朱红块（与国潮风一致，不用圆角）。
-- 冠军登场特效的光环与放射闪光由品牌粉改为描金，避免与黑金卡打架。
-- 全套色值集中在 theme.py 的 BUBBLE_* 常量，便于整体换肤。
+2026-12-13 改版：
+- 删除「今日战报」统计气泡（含 MVP 盲盒徽章与冠军登场动画）。统计信息
+  改由左键菜单里的「历史所有」查看，左键不再一次弹出两块界面。
+- 本模块此后只承担**瞬态提示**：`_toast()` 用的鎏金提示卡片，以及
+  退出前的关机提醒气泡。因此卡片不再有标题区与徽章区，只剩正文。
 
 作为 Mixin 混入 PetApp，self 语义保持不变。
 """
-import math
 import tkinter as tk
 import tkinter.font as tkfont
 
 from PIL import Image, ImageDraw, ImageTk
 
-import db
 from logger import logger
 from pet_ui.theme import (
     BUBBLE_BG,
     BUBBLE_BORDER,
-    BUBBLE_EDGE,
-    BUBBLE_GOLD,
-    BUBBLE_GOLD_DARK,
-    BUBBLE_GOLD_LIGHT,
     BUBBLE_INNER,
-    BUBBLE_RED,
     BUBBLE_TEXT,
     TIP_BG,
     TIP_BTN,
@@ -36,9 +29,6 @@ from pet_ui.theme import (
     TIP_TEXT,
     TRANSPARENT,
 )
-
-# 顶部烫金标题（字间距用空格拉开，营造国潮排版）
-BUBBLE_TITLE = '◆  今 日 战 报  ◆'
 
 # 关机提醒气泡文案与按钮
 SHUTDOWN_TIP = '宝宝记得电脑关机哦~'
@@ -52,52 +42,9 @@ def _hex_to_rgb(color):
 
 
 class PopupMixin:
-    """提供 _mvp_info / _show_bubble / _wrap_text / _render_card /
-    _close_popup / _popup / _draw_mvp_badge / _badge_enter_animation / _toast。
+    """提供 _wrap_text / _render_card / _render_tip_card / _popup /
+    _close_popup / _shutdown_prompt / _toast。
     """
-
-    def _mvp_info(self):
-        """返回今天与昨天的冠军键信息，用于气泡展示。
-
-        盲盒体验：今天的冠军在当天结束前不揭晓，显示「?」悬念；
-        昨天已封存，才能展示真正的冠军键（揭晓谜底 + 上场动画）。
-        """
-        from datetime import datetime, timedelta
-        yesterday = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
-        today_mvp = '?'   # 今日盲盒：当天结束前不揭晓
-        y_mvp = None      # 昨天冠军文案（无数据时保持 None）
-        y_name = None
-        tops = db.get_top_keys(yesterday)
-        if tops:
-            label = tops[0][0]
-            if len(tops) > 1:
-                label += f' 等{len(tops)}键'
-            y_mvp = f'{label} {tops[0][1]}'
-            y_name = label
-        return today_mvp, y_mvp, y_name
-
-    def _show_bubble(self):
-        """左键单击：显示/关闭气泡（toggle）。
-
-        再次点击桌宠可关闭正在显示的气泡；点击气泡本身也可关闭。
-        气泡内展示：今天的总次数 + 今天MVP（盲盒「?」）+ 昨天MVP（揭晓）。
-        """
-        # toggle：若气泡已在显示，再点一下则关闭
-        if self._active_popup is not None and self._active_popup.winfo_exists():
-            self._close_popup()
-            return
-        count = self.manager.current_count()
-        today_mvp, y_mvp, y_name = self._mvp_info()
-        mvp_items = [
-            {'label': '今天', 'display': f'今天MVP {today_mvp}', 'animate': False},
-        ]
-        if y_name is not None:
-            mvp_items.append({'label': '昨天',
-                              'display': f'昨天MVP ★ {y_mvp}',
-                              'animate': True})
-        body = (f'宝宝今天点击键盘的次数是 {count}\n'
-                f'快去休息吧~')
-        self._popup(body=body, duration=4000, mvps=mvp_items)
 
     def _wrap_text(self, text, font, wrap):
         """把文本按宽度 wrap 成多行，用于估算气泡尺寸。"""
@@ -169,14 +116,11 @@ class PopupMixin:
             except Exception:
                 pass
 
-    def _popup(self, body, wrap=240, duration=3000, mvps=None):
-        """弹出一个自动适配内容的鎏金国潮卡片。
+    def _popup(self, body, wrap=240, duration=3000):
+        """弹出一张自动适配内容的鎏金提示卡片（瞬态，到点淡出）。
 
-        结构自上而下：烫金标题 → 冠军徽章区 → 描金分隔线 → 正文。
-        点击卡片本身即可关闭。mvps 为冠军徽章列表，每项形如
-        {'label': '昨天', 'display': 'e 612', 'animate': True}。
-        带 animate 的徽章（已揭晓）播放「冠军登场」动画；
-        盲盒（今天）不播动画，显示「?」。
+        结构只剩正文：标题区、冠军徽章区、描金分隔线随统计气泡一起
+        删除（见模块 docstring）。点击卡片本身即可关闭。
         """
         if self._active_popup is not None and self._active_popup.winfo_exists():
             self._close_popup()
@@ -186,28 +130,9 @@ class PopupMixin:
         line_h = font.metrics('linespace')
         pad_x, pad_y = 18, 16
 
-        # 版式高度：标题 + 徽章区 + 分隔线
-        title_h = 22
-        title_gap = 6
-        badge_h = 30
-        badge_gap = 8
-        badge_len = len(mvps) if mvps else 0
-        badges_h = badge_len * (badge_h + badge_gap)
-        divider_h = 21
-
         max_w = max((font.measure(l) for l in lines), default=wrap)
-        badge_font = tkfont.Font(family='Microsoft YaHei UI', size=12,
-                                 weight='bold')
-        badges_req = max(
-            (badge_font.measure(m['display']) for m in (mvps or [])),
-            default=0) + 48
-        title_font = tkfont.Font(family='Microsoft YaHei UI', size=11,
-                                 weight='bold')
-        title_w = title_font.measure(BUBBLE_TITLE)
-        w = max(max_w + pad_x * 2, badges_req + 40, title_w + pad_x * 2, 200)
-        h = (pad_y + title_h + title_gap + badges_h + divider_h
-             + len(lines) * line_h + pad_y)
-        h = max(h, 60)
+        w = max(max_w + pad_x * 2, 200)
+        h = max(pad_y * 2 + len(lines) * line_h, 60)
         wrap_final = w - pad_x * 2
 
         x = self.root.winfo_x() + self._frame_w // 2 - w // 2
@@ -234,41 +159,9 @@ class PopupMixin:
         canvas.pack(fill='both', expand=True)
         canvas.create_image(0, 0, image=card_tk, anchor='nw')
 
-        y_cursor = pad_y
-        # 顶部烫金标题
+        # 正文（卡片现在只剩这一块内容）
         canvas.create_text(
-            w // 2, y_cursor + title_h // 2, text=BUBBLE_TITLE,
-            fill=BUBBLE_GOLD, font=('Microsoft YaHei UI', 11, 'bold'),
-            anchor='c',
-        )
-        y_cursor += title_h + title_gap
-
-        # 冠军徽章区
-        banner_meta = []
-        for m in (mvps or []):
-            cx, cy, geoms = self._draw_mvp_badge(
-                canvas, m['display'], w, y_cursor, animate=m['animate'])
-            banner_meta.append({
-                'animate': m['animate'], 'cx': cx, 'cy': cy,
-                'geoms': geoms,
-            })
-            y_cursor += badge_h + badge_gap
-
-        # 描金分隔线（中间短横，两端留白）
-        line_y = y_cursor + divider_h // 2
-        canvas.create_line(
-            pad_x + 20, line_y, w - pad_x - 20, line_y,
-            fill=BUBBLE_BORDER, width=1,
-        )
-        canvas.create_text(
-            w // 2, line_y, text='◆', fill=BUBBLE_GOLD,
-            font=('Microsoft YaHei UI', 7), anchor='c',
-        )
-        y_cursor += divider_h
-
-        # 正文
-        canvas.create_text(
-            pad_x, y_cursor, text=body, fill=BUBBLE_TEXT,
+            pad_x, pad_y, text=body, fill=BUBBLE_TEXT,
             font=('Microsoft YaHei UI', 11), justify='center',
             width=wrap_final, anchor='nw',
         )
@@ -297,129 +190,6 @@ class PopupMixin:
 
         # 卡片内容全部画好，再一次性显示（避免闪现浅色空窗）
         bubble.deiconify()
-
-        # 对已揭晓的冠军徽章播放「冠军登场」动画（含摇摆 + 光环 + 闪光）
-        for bm in banner_meta:
-            if bm['animate']:
-                self._badge_enter_animation(
-                    canvas, bm['cx'], bm['cy'], bm['geoms'])
-
-    def _draw_mvp_badge(self, canvas, badge_text, w, y_top, animate=False):
-        """在 y_top 处绘制一个冠军徽章，返回 (cx, cy, geoms)。
-
-        国潮风用直角块（不用圆角）：
-        - animate=True（已揭晓）：朱红底 + 亮金字 + 描金边；
-        - animate=False（盲盒）：描金底 + 深褐字 + 稍深金边。
-        geoms 供「摇摆登场」绝对定位使用。
-        """
-        badge_h = 30
-        cx = w // 2
-        cy = y_top + badge_h // 2
-        badge_font = tkfont.Font(family='Microsoft YaHei UI', size=12,
-                                 weight='bold')
-        text_w = badge_font.measure(badge_text)
-        badge_w = min(max(80, text_w + 48), w - 40)
-        x1 = cx - badge_w / 2
-        x2 = cx + badge_w / 2
-        y1 = y_top
-        y2 = y_top + badge_h
-
-        if animate:
-            fill, text_color, outline = BUBBLE_RED, BUBBLE_GOLD_LIGHT, BUBBLE_GOLD
-        else:
-            fill, text_color, outline = BUBBLE_GOLD, BUBBLE_GOLD_DARK, BUBBLE_EDGE
-
-        box = canvas.create_rectangle(x1, y1, x2, y2, fill=fill,
-                                      outline=outline, width=1)
-        txt = canvas.create_text(cx, cy, text=badge_text, fill=text_color,
-                                 font=('Microsoft YaHei UI', 12, 'bold'))
-        geoms = {'box': box, 'txt': txt, 'x1': x1, 'y1': y1,
-                 'x2': x2, 'y2': y2, 'cx': cx, 'cy': cy, 'bw': badge_w}
-        return cx, cy, geoms
-
-    def _badge_enter_animation(self, canvas, cx, cy, geoms):
-        """冠军登场：徽章摇摆登场（绝对定位、振幅衰减归位）+ 单圈扩散光环 + 放射闪光。
-
-        光环与闪光统一改用描金色（国潮金），避免黑金卡上出现粉色光晕。
-        特效元素打 'fx' 标签；每画一个特效就把徽章重新提到最顶层，
-        保证动画全程文字清晰；动画结束后统一删除特效。
-        """
-        def _raise_badge():
-            canvas.tag_raise(geoms['box'])
-            canvas.tag_raise(geoms['txt'])
-
-        try:
-            # 1) 双圈光环先后向外扩散：新圈出现时删除上一圈，只保留单圈
-            last_ring = {'a': None, 'b': None}
-
-            def _ring(series, r, color, width):
-                if last_ring[series] is not None:
-                    canvas.delete(last_ring[series])
-                oid = canvas.create_oval(
-                    cx - r, cy - r, cx + r, cy + r,
-                    outline=color, width=width, tags='fx')
-                last_ring[series] = oid
-                _raise_badge()
-
-            for step in range(1, 8):
-                aid = canvas.after(int(step * 40), (
-                    lambda r=8 + step * 7: _ring('a', r, BUBBLE_GOLD, 2)))
-                self._popup_after_ids.append(aid)
-            for step in range(1, 8):
-                aid = canvas.after(int(step * 40 + 160), (
-                    lambda r=6 + step * 6: _ring('b', r, BUBBLE_GOLD_LIGHT, 1)))
-                self._popup_after_ids.append(aid)
-
-            # 2) 放射闪光：8 条线从中心向外，逐帧变长 + 微转
-            prev_lines = []
-
-            def _flash(rr, st):
-                for lid in prev_lines:
-                    canvas.delete(lid)
-                prev_lines.clear()
-                for a in range(8):
-                    ang = a * math.pi / 4 + st * 0.15
-                    x1 = cx + math.cos(ang) * 5
-                    y1 = cy + math.sin(ang) * 5
-                    x2 = cx + math.cos(ang) * rr
-                    y2 = cy + math.sin(ang) * rr
-                    lid = canvas.create_line(x1, y1, x2, y2,
-                                             fill=BUBBLE_GOLD, width=1,
-                                             tags='fx')
-                    prev_lines.append(lid)
-                _raise_badge()
-
-            for step in range(1, 6):
-                reach = 6 + step * 7
-                aid = canvas.after(int(step * 45),
-                                   lambda rr=reach, st=step: _flash(rr, st))
-                self._popup_after_ids.append(aid)
-
-            # 3) 徽章摇摆登场：水平绝对位移，振幅衰减后归位
-            moves = []
-            for step in range(0, 11):
-                off = math.sin(step * 0.9) * 7 * (1 - step / 10.0)
-                moves.append(off)
-            moves.append(0)
-            for i, off in enumerate(moves):
-                def _sw(off=off):
-                    canvas.coords(geoms['box'],
-                                  geoms['x1'] + off, geoms['y1'],
-                                  geoms['x2'] + off, geoms['y2'])
-                    canvas.coords(geoms['txt'],
-                                  geoms['cx'] + off, geoms['cy'])
-                aid = canvas.after(int(i * 45), _sw)
-                self._popup_after_ids.append(aid)
-
-            # 4) 动画结束后清除所有光环与闪光
-            def _cleanup_fx():
-                canvas.delete('fx')
-                _raise_badge()
-
-            aid = canvas.after(800, _cleanup_fx)
-            self._popup_after_ids.append(aid)
-        except Exception:
-            logger.exception('冠军登场动画失败')
 
     def _render_tip_card(self, w, h, radius=TIP_RADIUS):
         """关机提醒专用：粉→浅紫对角渐变圆角卡片（柔和精致）。

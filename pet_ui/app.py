@@ -2,10 +2,10 @@
 
 拆分说明（2026-10-18）：
 本模块只保留「核心窗口与交互」——透明漂浮窗、图标加载与帧预生成、
-拖拽/单击/右键菜单。
+拖拽/单击/入口菜单。
 其余职责由 Mixin 拆分到独立文件，通过多重继承组合：
 - AnimationMixin  呼吸 / 挤压 / 拎起动画
-- PopupMixin      气泡卡片 / MVP 徽章 / 冠军登场特效
+- PopupMixin      气泡卡片（瞬态提示）/ 关机提醒
 - HeatmapMixin    键盘热力图
 - TableMixin      历史表格
 - MinimizeMixin   一键最小化
@@ -211,10 +211,10 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
         if self._lifting:
             self._lifting = False
             self._resume_idle()
-        # 按住未拖动视为"单击" → 挤压回弹 + 同步开关气泡与日程
+        # 按住未拖动视为"单击" → 挤压回弹 + 打开入口菜单
         if not self._moved:
             self._play_squash()
-            self._toggle_panels()
+            self._show_menu(e)
         self._press_origin = None
 
     # ---------- 事件绑定 ----------
@@ -229,61 +229,29 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
         widget.bind('<ButtonPress-1>', self._on_press)
         widget.bind('<B1-Motion>', self._on_motion)
         widget.bind('<ButtonRelease-1>', self._on_release)
-        widget.bind('<Button-3>', self._show_menu)
 
-    # ---------- 气泡 / 日程同步开关 ----------
-    def _panels_open(self):
-        """日程窗口或统计气泡是否有任一个正在显示。
-
-        作为「面板已展开」的统一判定：只要两者之一还开着，
-        下一次点击桌宠就应当把两者一起收起。
-        """
-        w = getattr(self, '_schedule_win', None)
-        try:
-            if w is not None and w.winfo_exists():
-                return True
-        except Exception:
-            pass
-        p = getattr(self, '_active_popup', None)
-        try:
-            return p is not None and p.winfo_exists()
-        except Exception:
-            return False
-
-    def _toggle_panels(self):
-        """左键单击：气泡与日程窗口同步开关。
-
-        未展开时两者一起出现；再次点击桌宠时两者一起关闭，
-        无需再手动点日程窗口的叉号。日程窗口的叉号仍可单独关闭它。
-        """
-        if self._panels_open():
-            self._on_schedule_close()   # 关日程窗口
-            self._close_popup()         # 关统计气泡
-        else:
-            # 气泡若已在显示则保留，避免被 _show_bubble 的 toggle 逻辑误关
-            if not (self._active_popup is not None
-                    and self._active_popup.winfo_exists()):
-                self._show_bubble()
-            self._show_schedule()
-
-    # ---------- 右键菜单 ----------
+    # ---------- 入口菜单 ----------
     def _show_menu(self, e):
+        """左键单击桌宠：唯一入口菜单。
+
+        2026-12-13 起左键不再分别弹「统计气泡 + 日程窗口」，而是统一收进
+        这一张菜单——先把入口收敛成一个，后续再换掉菜单的视觉形态。
+        「日程表」放在首位（它原先就是左键的默认动作，保住肌肉记忆）；
+        其余条目按「数据 → 工具 → 系统」三段分组，不再一条一分隔线。
+        """
         menu = tk.Menu(self.root, tearoff=0,
                        font=('Microsoft YaHei UI', 10),
                        bg='white', fg=TEXT_DARK,
                        activebackground='#1f1f1f', activeforeground='white')
+        menu.add_command(label='日程表', command=self._show_schedule)
         menu.add_command(label='历史所有', command=self._show_table)
-        menu.add_separator()
         menu.add_command(label='键盘热力图', command=self._show_heatmap)
         menu.add_separator()
         menu.add_command(label='琥珀', command=self._show_vault)
-        menu.add_separator()
         menu.add_command(label='翻译', command=self._show_translate)
-        menu.add_separator()
         menu.add_command(label='C 盘体检', command=self._show_disk_audit)
         menu.add_separator()
         menu.add_command(label='一键最小化', command=self._minimize_all)
-        menu.add_separator()
         menu.add_command(label='退出', command=self._shutdown_prompt)
         menu.tk_popup(e.x_root, e.y_root)
 
