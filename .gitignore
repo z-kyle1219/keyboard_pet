@@ -109,6 +109,12 @@ assets/*.jpeg
 assets/*.gif
 assets/*.bmp
 
+# 用户上传的头像：同样可能含个人信息，整个目录不入库。
+assets/user/
+
+# 记住「上次选了哪个头像」，只是一行路径，但属于本机状态，不入库
+icon_state.json
+
 # ===================== 说明 =====================
 # uv.lock / pyproject.toml / requirements.txt 建议提交，用于锁定与复现依赖，故不忽略。
 

@@ -17,7 +17,9 @@
 
 对外接口保持 `from pet_ui import PetApp` 不变，UI 行为与拆分前一致。
 """
+import os
 import tkinter as tk
+from collections import deque
 
 from PIL import Image
 
@@ -26,6 +28,7 @@ from logger import logger
 from pet_ui.animations import AnimationMixin
 from pet_ui.disk_ui import DiskMixin
 from pet_ui.heatmap import HeatmapMixin
+from pet_ui.icon_ui import IconMixin
 from pet_ui.minimize import MinimizeMixin
 from pet_ui.orbit_menu import OrbitMixin
 from pet_ui.popup import PopupMixin
@@ -47,7 +50,7 @@ from pet_ui.theme import TRANSPARENT
 class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
               ScheduleMixin, WeatherMixin,
               MinimizeMixin, DiskMixin, VaultMixin, TranslateMixin,
-              ClipboardMixin, OrbitMixin):
+              ClipboardMixin, IconMixin, OrbitMixin):
     def __init__(self, root, manager):
         self.root = root
         self.manager = manager
@@ -67,6 +70,10 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
         self._lift_photo = None     # 拖拽拎起帧
         self._anim_mode = 'idle'    # idle / squash
         self._anim_job = None       # 当前 after 任务 id
+        self._key_bubbles_enabled = True
+        self._key_bubble_listener = None
+        self._key_events = deque()
+        self._key_bubbles = []
         self._idle_idx = 0          # 呼吸帧游标
         self._lifting = False       # 是否处于拖拽拎起态
         # ---------- 日程表状态 ----------
@@ -136,10 +143,21 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
 
     # ---------- 图标 ----------
     def _load_icon(self):
-        # 图标直接取自 assets/：换图只需替换 assets/ 里的图片，重启后生效
+        # 图标取自 config.PET_ICON：换图既可以在 assets/ 里替换后重启，
+        # 也可以运行时调 change_pet_icon() 立刻生效（走的就是这个函数）。
         icon_path = config.PET_ICON
+        self._stop_anim()
+        # 先记住换图前的窗口几何：换头像不该把桌宠弹回屏幕左上角。
+        # 以「底部中心」为锚点，新图站在原来的位置，脚底不跳。
+        old_geom = None
+        if self._frame_w and self._frame_h:
+            try:
+                old_geom = (self.root.winfo_x(), self.root.winfo_y(),
+                            self._frame_w, self._frame_h)
+            except Exception:
+                old_geom = None
         try:
-            img = Image.open(icon_path)
+            img = Image.open(icon_path) if icon_path else _placeholder_icon()
         except Exception:
             # 图片损坏/路径错误：记录日志并回退到内置占位图标，不崩溃
             logger.exception('图标加载失败，回退到占位图：%s', icon_path)
@@ -158,6 +176,7 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
                        (1.04, 0.96), (1.0, 1.0))
         ]
         self._lift_photo = frame_to_photo(_compose_frame(pet, 0.75, 6))
+        self._load_cat_typing(icon_path)
 
         self._frame_w = self._idle_photos[0].width()
         self._frame_h = self._idle_photos[0].height()
@@ -172,10 +191,43 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
         self._bind_pet_events(self._icon)
 
         # 应用窗口尺寸（帧画布大小）并开始呼吸动画
-        self.root.geometry(f'{self._frame_w}x{self._frame_h}+120+120')
+        if old_geom:
+            ox, oy, ow, oh = old_geom
+            nx = ox + ow // 2 - self._frame_w // 2   # 中心对齐
+            ny = oy + oh - self._frame_h             # 底边对齐
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            nx = max(0, min(nx, sw - self._frame_w))
+            ny = max(0, min(ny, sh - self._frame_h))
+        else:
+            nx, ny = 120, 120
+        self.root.geometry(f'{self._frame_w}x{self._frame_h}+{nx}+{ny}')
+        self._update_key_bubble_listener()
         self._resume_idle()
         # 在图标上叠加头顶角标（「N 待办」，临近截止变红）
         self._setup_badge()
+
+    def change_pet_icon(self, path):
+        """运行时换桌宠头像：记住选择 → 重载渲染。返回是否成功。
+
+        换图不动窗口位置（`_load_icon` 以底部中心为锚点重排），
+        也不用重启程序。图读不出来时保留原头像、只提示一句。
+        """
+        if not path or not os.path.isfile(path):
+            self._toast('这张图找不到')
+            return False
+        previous = config.PET_ICON
+        # 先记住再重载：写盘失败不影响这次切换，只是下次启动会回到上一张
+        if not config.set_current_icon(path):
+            logger.warning('头像选择未能保存，下次启动会回到上一个')
+        try:
+            self._load_icon()
+            self._play_cat_handover(previous, path)
+        except Exception:
+            logger.exception('切换头像失败：%s', path)
+            self._toast('这张图读不出来，换一张试试')
+            return False
+        return True
 
     # ---------- 拖拽 ----------
     def _on_press(self, e):

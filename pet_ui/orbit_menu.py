@@ -49,10 +49,21 @@ class OrbitMixin:
         ('琥珀', '_show_vault', 'diamond'),
         ('翻译', '_show_translate', 'text'),
         ('天气', '_open_weather', 'weather'),
+        ('换头像', '_show_icon_menu', 'face'),
         ('C 盘体检', '_show_disk_audit', 'disc'),
         ('一键最小化', '_minimize_all', 'collapse'),
         ('退出', '_shutdown_prompt', 'close'),
     )
+
+    def _orbit_get_items(self):
+        """当前该显示哪一组条目。
+
+        默认是主菜单；点「换头像」后把 `_orbit_items` 换成头像列表，
+        复用同一个面板而不另开窗口——换头像是一层浅操作，再弹一个窗口
+        只会多一次「该点哪里」的犹豫。
+        """
+        items = getattr(self, '_orbit_items', None)
+        return items if items else self._ORBIT_ITEMS
 
     def _orbit_metrics(self):
         return PANEL_W, PANEL_H
@@ -85,7 +96,8 @@ class OrbitMixin:
             position = getattr(self, '_orbit_pos', 0.0)
         w, h = PANEL_W * SS, PANEL_H * SS
         img = Image.new('RGBA', (w, h), PANEL_BG)
-        count = len(self._ORBIT_ITEMS)
+        items = self._orbit_get_items()
+        count = len(items)
         slots = range(math.floor(position) - 3, math.floor(position) + 4)
         order = sorted(slots, key=lambda slot: abs(slot - position),
                        reverse=True)
@@ -105,7 +117,7 @@ class OrbitMixin:
             active = slot == round(position)
             row = Image.new('RGBA', (cw * SS, ch * SS))
             draw = ImageDraw.Draw(row)
-            label, _, icon = self._ORBIT_ITEMS[i]
+            label, _, icon = items[i]
             ink = FOCUS if active else self._orbit_mix(MUTED, PANEL_BG,
                                                        distance * 0.10)
             self._draw_orbit_icon(draw, icon, 52 * SS, ch * SS // 2, ink)
@@ -168,6 +180,20 @@ class OrbitMixin:
         elif kind == 'disc':
             d.ellipse([cx-8*u, cy-8*u, cx+8*u, cy+8*u], outline=ink, width=w)
             d.ellipse([cx-3*u, cy-3*u, cx+3*u, cy+3*u], fill=ink)
+        elif kind == 'face':
+            # 头像：圆脸 + 两点眼睛 + 弯嘴
+            d.ellipse([cx-8*u, cy-8*u, cx+8*u, cy+8*u], outline=ink, width=w)
+            d.ellipse([cx-4*u, cy-3*u, cx-2*u, cy-1*u], fill=ink)
+            d.ellipse([cx+2*u, cy-3*u, cx+4*u, cy-1*u], fill=ink)
+            d.arc([cx-5*u, cy-1*u, cx+5*u, cy+6*u], 20, 160, fill=ink, width=w)
+        elif kind == 'plus':
+            d.line([cx-7*u, cy, cx+7*u, cy], fill=ink, width=w)
+            d.line([cx, cy-7*u, cx, cy+7*u], fill=ink, width=w)
+        elif kind == 'back':
+            # 返回：向左的箭头
+            d.line([cx+6*u, cy, cx-6*u, cy], fill=ink, width=w)
+            d.line([cx-6*u, cy, cx-1*u, cy-5*u], fill=ink, width=w)
+            d.line([cx-6*u, cy, cx-1*u, cy+5*u], fill=ink, width=w)
         elif kind == 'collapse':
             d.line([cx-7*u, cy-7*u, cx+4*u, cy+4*u], fill=ink, width=w)
             d.line([cx+5*u, cy-2*u, cx+5*u, cy+5*u, cx-2*u, cy+5*u],
@@ -179,7 +205,7 @@ class OrbitMixin:
     def _orbit_hit(self, x, y):
         """仅激活中央主卡；点击其它位置收起，避免误触侧后方卡片。"""
         position = getattr(self, '_orbit_pos', 0.0)
-        index = round(position) % len(self._ORBIT_ITEMS)
+        index = round(position) % len(self._orbit_get_items())
         center_y = self._orbit_row_y(round(position) - position)
         if (PANEL_W * 0.18 <= x <= PANEL_W * 0.82 and
                 center_y - CARD_H / 2 <= y <= center_y + CARD_H / 2):
@@ -234,6 +260,8 @@ class OrbitMixin:
         self._orbit_win = None
         self._orbit_canvas = None
         self._orbit_photo = None
+        # 下次打开回到主菜单，别停在「换头像」那一页
+        self._orbit_items = None
         job = getattr(self, '_orbit_anim_after', None)
         self._orbit_anim_after = None
         if job:
@@ -307,7 +335,7 @@ class OrbitMixin:
         self._orbit_anim_after = self.root.after(16, self._orbit_animate)
 
     def _orbit_activate(self, _e=None):
-        index = round(getattr(self, '_orbit_pos', 0.0)) % len(self._ORBIT_ITEMS)
+        index = round(getattr(self, '_orbit_pos', 0.0)) % len(self._orbit_get_items())
         return self._orbit_run(index)
 
     def _orbit_click(self, e):
@@ -318,8 +346,11 @@ class OrbitMixin:
         self._orbit_run(hit)
 
     def _orbit_run(self, index):
-        label, method, _ = self._ORBIT_ITEMS[index]
-        handler = getattr(self, method, None)
+        items = self._orbit_get_items()
+        label, method, _ = items[index]
+        # method 通常是方法名（主菜单）；头像列表里的每一项要带一个路径参数，
+        # 用现成的可调用对象塞进来，省掉一个「按索引反查路径」的中间层。
+        handler = method if callable(method) else getattr(self, method, None)
         self._close_orbit_menu()
         if handler is None:
             logger.error('入口面板条目缺少处理函数：%s → %s', label, method)

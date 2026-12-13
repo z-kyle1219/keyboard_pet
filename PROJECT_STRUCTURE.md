@@ -24,6 +24,8 @@ keyboard_pet/
 ├── clipboard_stack.py   # 剪贴板夹数据层（按「新→旧」排列的纯逻辑栈；时间可注入）
 ├── clipboard_watch.py   # 剪贴板监听与读写（轮询序列号 + 文本/DIB + 隐私标记）
 ├── clipboard_paste.py   # 自动粘贴（等修饰键松开 + 还焦点 + 不污染键盘统计）
+├── pet_icon.py          # 头像导入（EXIF 转正 + 长边压到 800 + 落 assets/user/，纯逻辑）
+├── icon_cutout.py       # AI 抠背景（可选依赖 rembg，没装就返回 None 静默跳过）
 ├── pet_ui/              # 桌宠界面包（原单文件 pet_ui.py 拆分而来）
 │   ├── __init__.py      # 对外导出 PetApp（导入方式保持不变）
 │   ├── theme.py         # 配色与渲染参数常量
@@ -38,6 +40,7 @@ keyboard_pet/
 │   ├── translate_ui.py  # 翻译（热键快译 + 输入窗口 + 玄墨译文卡片）
 │   ├── disk_ui.py       # C 盘体检窗口（只读：列表 + 判定依据 + 送你去资源管理器）
 │   ├── clipboard_ui.py  # 剪贴板夹面板（栈视图：最新在前；行尾垃圾桶 + 右上角 ✕/清空）
+│   ├── icon_ui.py       # 换头像（入口面板子页 + 文件导入后台线程）
 │   └── app.py           # PetApp 主类：窗口 / 图标 / 拖拽 / 左键入口菜单
 │
 ├── tests/               # pytest 回归用例（琥珀加解密/模糊匹配、天气解析与循环、翻译方向/缓存/错误兜底、跨天滚动、C 盘体检规则、自启动启动器生成与幂等、剪贴板栈顺序/去重/封顶/批次/取用游标、静默窗口、修饰键等待）
@@ -47,7 +50,10 @@ keyboard_pet/
 │
 ├── assets/              # 资源目录
 │   ├── *.png             # 桌宠图标（优先带透明通道的 PNG，人物轮廓最佳）
-│   └── *.jpg             # 无透明图时兜底（圆角显示）
+│   ├── *.jpg             # 无透明图时兜底（圆角显示）
+│   └── user/             # 用户上传的头像（含个人信息，整目录 gitignore）
+│
+├── icon_state.json      # 记住当前用哪个头像、上次从哪个目录选图（本机状态，不入库）
 │
 ├── keyboard_stats.db    # SQLite 数据库（运行时自动生成）
 │
@@ -65,7 +71,7 @@ keyboard_pet/
 | **main.py** | 程序入口 | 串起监听、窗口、后台线程；全局 try/except 兜底 + 退出前落库 |
 | **autostart.py** | 开机自启动 | **默认开启、无 UI 开关**；`ensure_enabled()` 每次启动幂等校正「启动」文件夹里的 `KeyboardPet.vbs`（内容绑定当前解释器/项目路径，不一致才重写），用 pythonw 无窗口启动 main.py |
 | **logger.py** | 日志 | 写入 `pet.log`（UTF-8）；配合各模块排查运行时问题 |
-| **config.py** | 路径与资源发现 | `find_icon()` 优先扫描 `assets/` 里带透明通道的 PNG（回退任意图片）；无配置文件，换图只需替换 `assets/` 图片 |
+| **config.py** | 路径与资源发现 | 头像来源优先级：`icon_state.json` 记住的 → `assets/clack-clack/` 默认猫 → `find_icon()` 自动发现 `assets/` 根目录本地图 → `assets/user/` 上传图；猫图与动画随仓库分发，用户照片仍忽略。`PET_ICON` 运行时可变，改它走 `set_current_icon()` |
 | **db.py** | 数据存取 | `daily_stats` 按天聚合 + `daily_key_stats` 按键明细；提供 `get_daily_mvp` 冠军键查询 |
 | **db_todo.py** | 待办数据层 | `todo` 表（标题/截止/是否完成/完成时刻）；未完成轮换、勾掉留一天的查询逻辑 |
 | **db_vault.py** | 琥珀数据层 | `vault_accounts` 表；**只存取密文**，不负责加解密；名称/密码必填，网址/备注选填 |
@@ -91,6 +97,7 @@ keyboard_pet/
 | **clipboard_stack.py** | 剪贴板夹数据层（纯逻辑） | 内部按「新 → 旧」排列（`[0]` 最新），**文本/图片/混合统一后进先出**；连续重复内容去重；条数（`MAX_ITEMS=60`）与总字节（`MAX_TOTAL_BYTES=80MB`）双重封顶，只从最旧端丢；图片存 **PNG 压缩字节**而非位图（4K 截图 30MB → 1~3MB）；批次按 6 秒间隔自动分组；取用游标存**对象引用**而非下标（途中新内容 `insert(0)` 会让下标整体后移）；`_round_done` 区分「还没开始」与「已取完一轮」；不碰剪贴板、不碰 tk、不写日志，时间由 `now=` 注入 |
 | **clipboard_watch.py** | 剪贴板监听与读写 | 用 `GetClipboardSequenceNumber` 轮询（300ms，序列号变了才真读，开销近乎为零，避免 `AddClipboardFormatListener` 的消息循环）；读 `CF_UNICODETEXT` / `CF_DIB`；识别 `ExcludeClipboardContentFromMonitorProcessing`、`CanIncludeInClipboardHistory=0` 等「别记录我」标记，命中就跳过；**自我写入不回声**（`mark_self_write()`）；写图片走 `CF_DIB`（PIL 不能直接写系统剪贴板，不引入 pywin32） |
 | **clipboard_paste.py** | 自动粘贴 | 三条现实约束收在这里：① `Ctrl+Alt+V` 触发时修饰键还按着，必须先等三秒键全松开再发，否则变成 `Ctrl+Alt+V`（Word 里是「选择性粘贴」）；② `SetForegroundWindow` 会被系统静默拒绝，按回去后**验证** `GetForegroundWindow` 真的是目标；③ 发送前再验一次前台，**绝不在桌宠自己的窗口里打字**，宁可不粘 |
+| **pet_ui/icon_ui.py** | 换头像界面 | `IconMixin`：入口面板的「换头像」子页（上传照片… / 按键气泡开关 / 删除上传头像 / 默认与上传头像列表）；选图走系统对话框，导入在后台线程，删除仅允许作用于 `assets/user/` |
 | **pet_ui/clipboard_ui.py** | 剪贴板夹面板 | `ClipboardMixin`：面板只从桌宠菜单打开（**全局只留 `Ctrl+Alt+V` 一个热键**）；面板内只认鼠标——滚轮/单击选中、**双击直接粘贴**、行尾小垃圾桶删单条、`Del` 删选中、`Esc` 只关不粘、**右上角 ✕ 关面板**（只关不粘，空面板也在）、右上角「清空」需**点两下**才真清；后台每 0.4s 记录「最近一个外来前台窗口」（面板从桌宠打开时，当场记只会记到桌宠自己）；粘贴走单线程队列串行发送 |
 
 > 拆分后各模块通过 Mixin 混入 `PetApp`（`AnimationMixin` / `PopupMixin` / `HeatmapMixin` / `TableMixin` / `ScheduleMixin` / `VaultMixin` / `TranslateMixin` / `ClipboardMixin`），
@@ -254,7 +261,7 @@ python main.py
 |------|------|
 | 待机 | 呼吸动画：人物轻微上下浮动，阴影随之缩放 |
 | 拖动图标 | 拖到任意位置（拖拽时人物"拎起"：阴影缩小、人物上浮） |
-| 左键单击 | 挤压回弹动画 + 开合轨道菜单（日程表 / 历史所有 / 键盘热力图 / 琥珀 / 翻译 / 剪贴板夹 / C 盘体检 / 一键最小化 / 退出）。左键原先是「气泡 + 日程」双弹，2026-12-13 起收敛成唯一入口，右键入口已移除 |
+| 左键单击 | 挤压回弹动画 + 开合轨道菜单（日程表 / 历史所有 / 键盘热力图 / 琥珀 / 翻译 / **换头像** / 剪贴板夹 / C 盘体检 / 一键最小化 / 退出）。左键原先是「气泡 + 日程」双弹，2026-12-13 起收敛成唯一入口，右键入口已移除 |
 | 轨道面板浏览 | 紧凑的浅薄荷色面板，图标和文字沿弧线错落排列。当前项以青绿色粗体突出，其余项淡化。滚轮或 ↑/↓ 切换焦点，条目经过中央时轻轻弹起。点击当前项或按 Enter 执行，按 Esc 或点空白关闭 |
 | 面板收起 | 再点桌宠 / 按 Esc / 点面板空白，三者任一 |
 | 头顶角标 | 常驻显示「N 待办」；存在临近截止（≤12h）的待办时由粉色变红 |
