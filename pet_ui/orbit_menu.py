@@ -48,6 +48,7 @@ class OrbitMixin:
         ('剪贴板夹', '_toggle_clipboard', 'clip'),
         ('琥珀', '_show_vault', 'diamond'),
         ('翻译', '_show_translate', 'text'),
+        ('天气', '_open_weather', 'weather'),
         ('C 盘体检', '_show_disk_audit', 'disc'),
         ('一键最小化', '_minimize_all', 'collapse'),
         ('退出', '_shutdown_prompt', 'close'),
@@ -159,6 +160,11 @@ class OrbitMixin:
             d.line([cx - 5*u, cy + 5*u, cx + 2*u, cy + 5*u], fill=ink, width=w)
         elif kind == 'diamond':            d.line([cx, cy-8*u, cx+8*u, cy, cx, cy+8*u,
                     cx-8*u, cy, cx, cy-8*u], fill=ink, width=w, joint='curve')
+        elif kind == 'weather':
+            d.ellipse([cx-4*u, cy-4*u, cx+4*u, cy+4*u], outline=ink, width=w)
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                d.line([cx+dx*6*u, cy+dy*6*u, cx+dx*9*u, cy+dy*9*u],
+                       fill=ink, width=w)
         elif kind == 'disc':
             d.ellipse([cx-8*u, cy-8*u, cx+8*u, cy+8*u], outline=ink, width=w)
             d.ellipse([cx-3*u, cy-3*u, cx+3*u, cy+3*u], fill=ink)

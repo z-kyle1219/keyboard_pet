@@ -11,12 +11,14 @@
 线程安全：本模块所有方法都必须由主线程调用。
 天气线程只能通过 root.after(0, ...) 调度到主线程后再调 show_weather()。
 """
+import threading
 import tkinter as tk
 from datetime import datetime
 
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 from logger import logger
+from pet_ui.theme import UI_ACCENT, UI_BG, UI_CARD, UI_INK, UI_MUTED, UI_TEXT
 
 # ---------- 星夜配色 ----------
 SKY_TOP = (19, 42, 92)
@@ -345,6 +347,108 @@ def _render_card(current, changes, scale=1.0):
 class WeatherMixin:
     """天气气泡：作为 Mixin 混入 PetApp。"""
 
+    def _open_weather(self):
+        from weather import load_coordinates
+
+        try:
+            coordinates = load_coordinates()
+        except Exception:
+            self._toast('无法读取天气地区')
+            return
+        if coordinates:
+            self._refresh_weather(coordinates)
+        else:
+            self._edit_weather_coordinates()
+
+    def _edit_weather_coordinates(self):
+        from weather import load_coordinates, save_coordinates
+
+        existing = getattr(self, '_weather_settings', None)
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            return
+        try:
+            coordinates = load_coordinates()
+        except Exception:
+            self._toast('无法读取天气地区')
+            return
+
+        win = self._weather_settings = tk.Toplevel(self.root)
+        win.title('天气地区')
+        win.attributes('-topmost', True)
+        win.resizable(False, False)
+        panel = tk.Frame(win, bg=UI_BG, padx=16, pady=12)
+        panel.pack(fill='both', expand=True)
+        for column, label in enumerate(('经度', '纬度'), 1):
+            tk.Label(panel, text=label, bg=UI_BG, fg=UI_MUTED).grid(
+                row=0, column=column, pady=(0, 4))
+
+        fields = []
+        for index in range(2):
+            label = '地区 1' if index == 0 else '地区 2（选填）'
+            tk.Label(panel, text=label, bg=UI_BG, fg=UI_TEXT).grid(
+                row=index + 1, column=0, padx=(0, 10))
+            pair = []
+            for column in range(2):
+                entry = tk.Entry(panel, width=13, bg=UI_CARD, fg=UI_TEXT,
+                                 insertbackground=UI_TEXT, relief='flat')
+                entry.grid(row=index + 1, column=column + 1, padx=4, pady=5,
+                           ipady=4)
+                if index < len(coordinates):
+                    entry.insert(0, str(coordinates[index][column]))
+                pair.append(entry)
+            fields.append(pair)
+
+        status = tk.Label(panel, text='坐标仅在查询时发送给和风天气',
+                          bg=UI_BG, fg=UI_MUTED)
+        status.grid(row=3, columnspan=3, sticky='w', pady=(6, 8))
+
+        def save():
+            try:
+                saved = save_coordinates([tuple(e.get() for e in pair)
+                                          for pair in fields])
+            except ValueError as exc:
+                status.config(text=str(exc))
+                return
+            except Exception:
+                status.config(text='保存地区失败，请重试')
+                return
+            win.destroy()
+            self._refresh_weather(saved)
+
+        tk.Button(panel, text='绑定并查看', command=save, bg=UI_ACCENT,
+                  fg=UI_INK, relief='flat').grid(row=4, columnspan=3, sticky='e')
+        win.bind('<Escape>', lambda _event: win.destroy())
+        fields[0][0].focus_set()
+
+    def _refresh_weather(self, coordinates):
+        from weather import fetch_all
+
+        request = object()
+        self._weather_request = request
+        self._toast('正在查询天气')
+
+        def finish(current):
+            if self._weather_request is not request:
+                return
+            if current:
+                self.show_weather(current)
+            else:
+                self._toast('天气查询失败，请检查网络和和风天气配置')
+                self._edit_weather_coordinates()
+
+        def fetch():
+            try:
+                current = fetch_all(coordinates)
+            except Exception:
+                current = {}
+            try:
+                self.root.after(0, finish, current)
+            except (RuntimeError, tk.TclError):
+                pass
+
+        threading.Thread(target=fetch, daemon=True).start()
+
     def _fit_scale(self, n_cols):
         """计算一个既跟随 DPI、又保证卡片不超出屏幕的缩放系数。"""
         try:
@@ -396,12 +500,17 @@ class WeatherMixin:
         canvas.pack()
         canvas.create_image(0, 0, image=photo, anchor='nw')
         canvas._card_img = photo
+        edit = tk.Button(canvas, text='地区设置', command=self._edit_weather_coordinates,
+                         bg=UI_CARD, fg=UI_TEXT, relief='flat')
+        canvas.create_window(cw - 12, 12, window=edit, anchor='ne')
+        win.bind('<Escape>', lambda _event: self._close_weather())
 
-        for (x1, y1, x2, y2) in hits.values():
-            canvas.create_rectangle(x1, y1, x2, y2, fill='', outline='',
-                                    tags='btn_confirm')
-        canvas.tag_bind('btn_confirm', '<Button-1>',
-                        lambda e: self._on_weather_confirm())
+        def confirm(event):
+            if any(x1 <= event.x <= x2 and y1 <= event.y <= y2
+                   for x1, y1, x2, y2 in hits.values()):
+                self._on_weather_confirm()
+
+        canvas.bind('<Button-1>', confirm)
 
         self._weather_win = win
         self._place_weather_win()

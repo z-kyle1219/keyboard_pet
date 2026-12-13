@@ -13,7 +13,9 @@
 - 3d    未来 3 天（取今天与明天的最高/最低温，做白天/夜间对比）
 - 72h   未来 72 小时（逐小时，用于"阴晴变化时段条"与"降雨时段"）
 """
+import json
 import os
+import re
 
 import requests
 
@@ -34,13 +36,55 @@ try:
 except Exception:
     logger.exception("加载 .env 失败")
 
-# ============================================================
-# 配置：改这里即可换地点（别人 copy 代码只需改这一处）
-# ============================================================
-LOCATIONS = [
-    {"name": "北京邮电大学 · 沙河校区", "coord": "116.28,40.10"},
-    {"name": "大连理工大学 · 凌水校区", "coord": "121.52,38.88"},
-]
+_LOCATIONS_KEY = "weather_locations"
+
+
+def _parse_coordinate(value, directions):
+    match = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*°?\s*([NSEW]?)",
+                         str(value).strip().upper())
+    if not match:
+        raise ValueError("请输入有效经纬度")
+    number, direction = match.groups()
+    if direction and (direction not in directions or number.startswith("-")):
+        raise ValueError("请检查经纬度方向和正负号")
+    return -float(number) if direction in ("W", "S") else float(number)
+
+
+def _validate_coordinates(pairs):
+    if len(pairs) not in (1, 2):
+        raise ValueError("请输入一组或两组坐标")
+    coordinates = []
+    for longitude, latitude in pairs:
+        if not str(longitude).strip() and not str(latitude).strip():
+            continue
+        lon = _parse_coordinate(longitude, "EW")
+        lat = _parse_coordinate(latitude, "NS")
+        if not (-180 <= lon <= 180 and -90 <= lat <= 90):
+            raise ValueError("经度须在 ±180 内，纬度须在 ±90 内")
+        coordinates.append((lon, lat))
+    if not coordinates:
+        raise ValueError("请至少填写一组经纬度")
+    return coordinates
+
+
+def load_coordinates():
+    from db import get_state
+
+    value = get_state(_LOCATIONS_KEY)
+    if not value:
+        return []
+    try:
+        return _validate_coordinates(json.loads(value))
+    except (TypeError, ValueError):
+        return []
+
+
+def save_coordinates(pairs):
+    from db import set_state
+
+    coordinates = _validate_coordinates(pairs)
+    set_state(_LOCATIONS_KEY, json.dumps(coordinates))
+    return coordinates
 
 # 突变阈值：气温比上次播报降 >= 这个值，算"骤降"
 TEMP_DROP_THRESHOLD = 5
@@ -77,11 +121,11 @@ def _get(path, coord, timeout=TIMEOUT):
         resp = requests.get(url, params=params, timeout=timeout)
         data = resp.json()
     except Exception:
-        logger.exception("天气请求失败 path=%s coord=%s", path, coord)
+        logger.warning("天气请求失败 path=%s", path)
         return None
     if data.get("code") != "200":
-        logger.warning("天气接口返回异常 code=%s path=%s coord=%s",
-                       data.get("code"), path, coord)
+        logger.warning("天气接口返回异常 code=%s path=%s",
+                       data.get("code"), path)
         return None
     return data
 
@@ -264,16 +308,19 @@ def fetch_location(coord):
     return result
 
 
-def fetch_all():
+def fetch_all(coordinates=None):
     """拉取所有地点的天气。
 
     返回: {地点名: 地点数据字典}，某个地点失败则不在结果里。
     """
     result = {}
-    for loc in LOCATIONS:
-        data = fetch_location(loc["coord"])
+    if coordinates is None:
+        coordinates = load_coordinates()
+    for index, (lon, lat) in enumerate(coordinates, 1):
+        data = fetch_location(f"{lon:.2f},{lat:.2f}")
         if data is not None:
-            result[loc["name"]] = data
+            data["_coordinates"] = (lon, lat)
+            result[f"地区 {index}"] = data
     return result
 
 
@@ -288,7 +335,7 @@ def detect_change(old, new):
     - 明天白天/夜间预报温度骤降 >= TEMP_DROP_THRESHOLD
     """
     changes = []
-    if not old or not new:
+    if not old or not new or old.get("_coordinates") != new.get("_coordinates"):
         return changes
 
     o_now, n_now = old.get("now", {}), new.get("now", {})
