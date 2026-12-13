@@ -54,14 +54,17 @@ def _validate_coordinates(pairs):
     if len(pairs) not in (1, 2):
         raise ValueError("请输入一组或两组坐标")
     coordinates = []
-    for longitude, latitude in pairs:
+    for place, longitude, latitude in pairs:
         if not str(longitude).strip() and not str(latitude).strip():
             continue
+        place = str(place).strip()
+        if not place:
+            raise ValueError("请填写地区名称")
         lon = _parse_coordinate(longitude, "EW")
         lat = _parse_coordinate(latitude, "NS")
         if not (-180 <= lon <= 180 and -90 <= lat <= 90):
             raise ValueError("经度须在 ±180 内，纬度须在 ±90 内")
-        coordinates.append((lon, lat))
+        coordinates.append((place, lon, lat))
     if not coordinates:
         raise ValueError("请至少填写一组经纬度")
     return coordinates
@@ -74,7 +77,11 @@ def load_coordinates():
     if not value:
         return []
     try:
-        return _validate_coordinates(json.loads(value))
+        saved = json.loads(value)
+        if saved and len(saved[0]) == 2:
+            saved = [(f"地区 {index}", *pair)
+                     for index, pair in enumerate(saved, 1)]
+        return _validate_coordinates(saved)
     except (TypeError, ValueError):
         return []
 
@@ -316,11 +323,11 @@ def fetch_all(coordinates=None):
     result = {}
     if coordinates is None:
         coordinates = load_coordinates()
-    for index, (lon, lat) in enumerate(coordinates, 1):
+    for name, lon, lat in coordinates:
         data = fetch_location(f"{lon:.2f},{lat:.2f}")
         if data is not None:
             data["_coordinates"] = (lon, lat)
-            result[f"地区 {index}"] = data
+            result[name] = data
     return result
 
 

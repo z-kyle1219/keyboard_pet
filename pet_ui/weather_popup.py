@@ -379,34 +379,36 @@ class WeatherMixin:
         win.resizable(False, False)
         panel = tk.Frame(win, bg=UI_BG, padx=16, pady=12)
         panel.pack(fill='both', expand=True)
-        for column, label in enumerate(('经度', '纬度'), 1):
+        headers = ('地区名称', '经度', '纬度')
+        for column, label in enumerate(headers):
             tk.Label(panel, text=label, bg=UI_BG, fg=UI_MUTED).grid(
-                row=0, column=column, pady=(0, 4))
+                row=0, column=column + 1, pady=(0, 4))
 
         fields = []
         for index in range(2):
-            label = '地区 1' if index == 0 else '地区 2（选填）'
-            tk.Label(panel, text=label, bg=UI_BG, fg=UI_TEXT).grid(
+            row_label = '地区 1' if index == 0 else '地区 2（选填）'
+            tk.Label(panel, text=row_label, bg=UI_BG, fg=UI_TEXT).grid(
                 row=index + 1, column=0, padx=(0, 10))
-            pair = []
-            for column in range(2):
-                entry = tk.Entry(panel, width=13, bg=UI_CARD, fg=UI_TEXT,
+            fields_for_place = []
+            for column in range(3):
+                entry = tk.Entry(panel, width=16 if column == 0 else 13,
+                                 bg=UI_CARD, fg=UI_TEXT,
                                  insertbackground=UI_TEXT, relief='flat')
                 entry.grid(row=index + 1, column=column + 1, padx=4, pady=5,
                            ipady=4)
                 if index < len(coordinates):
                     entry.insert(0, str(coordinates[index][column]))
-                pair.append(entry)
-            fields.append(pair)
+                fields_for_place.append(entry)
+            fields.append(fields_for_place)
 
         status = tk.Label(panel, text='坐标仅在查询时发送给和风天气',
                           bg=UI_BG, fg=UI_MUTED)
-        status.grid(row=3, columnspan=3, sticky='w', pady=(6, 8))
+        status.grid(row=3, columnspan=4, sticky='w', pady=(6, 8))
 
         def save():
             try:
-                saved = save_coordinates([tuple(e.get() for e in pair)
-                                          for pair in fields])
+                saved = save_coordinates([tuple(e.get() for e in row)
+                                          for row in fields])
             except ValueError as exc:
                 status.config(text=str(exc))
                 return
@@ -417,7 +419,7 @@ class WeatherMixin:
             self._refresh_weather(saved)
 
         tk.Button(panel, text='绑定并查看', command=save, bg=UI_ACCENT,
-                  fg=UI_INK, relief='flat').grid(row=4, columnspan=3, sticky='e')
+                  fg=UI_INK, relief='flat').grid(row=4, columnspan=4, sticky='e')
         win.bind('<Escape>', lambda _event: win.destroy())
         fields[0][0].focus_set()
 
