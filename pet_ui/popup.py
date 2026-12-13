@@ -31,7 +31,7 @@ from pet_ui.theme import (
 )
 
 # 关机提醒气泡文案与按钮
-SHUTDOWN_TIP = '宝宝记得电脑关机哦~'
+SHUTDOWN_TIP = '记得关机哦~'
 SHUTDOWN_BTN = '知道啦'
 
 
