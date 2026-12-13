@@ -822,3 +822,153 @@ def test_pattern_rules_shape():
         assert rule['level'] in ('A', 'B', 'C')
         assert rule['label'] and rule['advice']
         assert name == name.lower(), '模式表的键必须是全小写'
+
+
+# ------------------------------------------------------- C 级的判断线索
+# 普通人认不出 ext4.vhdx、认不出 .pth 和 .ckpt 的区别，所以 C 级不能
+# 只把「自己判断」四个字甩给用户。给的是两个他一定答得出的事实：
+# 多久没动过、现在有没有程序占着。
+class _ShareViolation(OSError):
+    """模拟 Windows 共享冲突（WinError 32）：有进程正占着这个文件。"""
+    winerror = 32
+
+
+def test_busy_state_free_for_normal_file(tmp_path):
+    f = tmp_path / 'a.bin'
+    f.write_bytes(b'x')
+    assert disk_audit._busy_state(str(f)) == 'free'
+
+
+def test_busy_state_busy_on_share_violation(tmp_path, monkeypatch):
+    f = tmp_path / 'a.bin'
+    f.write_bytes(b'x')
+
+    def fake_open(*_a, **_k):
+        raise _ShareViolation(32, 'in use')
+
+    monkeypatch.setattr(disk_audit.os, 'open', fake_open)
+    assert disk_audit._busy_state(str(f)) == 'busy'
+
+
+def test_busy_state_unknown_when_access_denied(tmp_path, monkeypatch):
+    """拒绝访问分不清是只读还是被占用——分不清就不猜。"""
+    f = tmp_path / 'a.bin'
+    f.write_bytes(b'x')
+
+    def fake_open(*_a, **_k):
+        raise OSError(13, 'permission denied')
+
+    monkeypatch.setattr(disk_audit.os, 'open', fake_open)
+    assert disk_audit._busy_state(str(f)) == 'unknown'
+    assert 'unknown' not in disk_audit.BUSY_TEXT      # 不确定就不给文案
+
+
+def test_busy_state_gone_when_file_disappeared(tmp_path):
+    """扫描中途被删掉的要单独说，别混进「被占用」。"""
+    missing = tmp_path / 'nope.bin'
+    assert disk_audit._busy_state(str(missing)) == 'gone'
+
+
+def test_busy_state_dir_is_unknown(tmp_path):
+    """目录没有「被占用」这个概念，不能假装有。"""
+    assert disk_audit._busy_state(str(tmp_path)) == 'unknown'
+
+
+def test_judge_clues_gives_time_and_busy(tmp_path):
+    f = tmp_path / 'model.pth'
+    _touch(f, 1024, mtime=1_000_000)          # 2001 年
+    clues = disk_audit._judge_clues(str(f))
+    assert any('最后修改于' in c for c in clues)
+    assert any('年前' in c for c in clues)
+    assert any('没有程序占用' in c for c in clues)
+
+
+def test_judge_clues_for_dir_gives_two_times(tmp_path):
+    """目录要给两个时间：节点增删时间 + 里面最新的改动时间。
+
+    只看前者会被 AppData 那种不停被别的应用写子目录的地方骗到。
+    """
+    d = tmp_path / 'build'
+    d.mkdir()
+    _touch(d / 'out' / 'a.o', 16, mtime=1_000_000)
+    clues = disk_audit._judge_clues(str(d))
+    assert any('目录最后增删于' in c for c in clues)
+    assert any('里面最新改动的文件也在' in c for c in clues)
+    # 里面的文件是 2001 年的：第二条线索必须跟着文件走，不是跟着目录走
+    inner = [c for c in clues if '里面最新改动' in c]
+    assert inner and '年前' in inner[0]
+
+
+def test_judge_clues_dir_ignores_shallow_noise_outside_depth(tmp_path):
+    """浅扫只认近处：深 3 层的陈年文件不该被当成「目录还活着」。"""
+    d = tmp_path / 'deep'
+    _touch(d / 'a' / 'b' / 'c' / 'old.bin', 8, mtime=1_000_000)
+    recent = disk_audit._recent_mtime(str(d), max_depth=0)
+    assert recent is None          # 只看顶层，一条文件都没有
+
+
+def test_judge_clues_survives_missing_path():
+    assert disk_audit._judge_clues(r'Z:\不存在\x.bin') == []
+
+
+def test_c_level_advice_points_to_clues_not_to_user():
+    """C 级不许把判断甩回给用户：「自己判断」「自己确认」出现即违规。"""
+    banned = ('自己判断', '你自己判断', '自己确认', '请自己')
+    c_rules = [(r['label'], r) for r in disk_audit.KNOWN_RULES
+               if r['level'] == 'C']
+    c_rules += [(r['label'], r) for r in disk_audit.EXT_RULES.values()
+                if r['level'] == 'C']
+    c_rules += [(r['label'], r) for r in disk_audit.PATTERN_RULES.values()
+                if r['level'] == 'C']
+    assert c_rules, 'C 级规则不该一条都没有'
+    for label, rule in c_rules:
+        text = rule['what'] + rule['advice']
+        for word in banned:
+            assert word not in text, f'{label} 的文案还在甩锅：{word}'
+
+
+def test_scan_known_c_item_carries_judge_clues(tmp_path, monkeypatch):
+    """L1 命中的 C 项必须带上线索，否则用户还是只有一句话和一个数字。"""
+    here = tmp_path / 'cache'
+    _touch(here / 'a.tmp', 2048)
+    monkeypatch.setattr(disk_audit, 'KNOWN_RULES',
+                        _one_rule('系统临时文件', str(here)))
+
+    root = os.path.splitdrive(str(tmp_path))[0] + '/'
+    items, _ = disk_audit.scan_known(root=root)
+    assert items
+    joined = '\n'.join(items[0]['evidence'])
+    assert '目录最后增删于' in joined
+
+
+def test_scan_tree_big_file_names_the_kind(tmp_path, monkeypatch):
+    """兜底大文件要按后缀说一句人话，不能只写「一个大文件」。"""
+    monkeypatch.setattr(disk_audit, 'BIG_FILE_THRESHOLD', 1024)
+    _touch(tmp_path / 'movie.mkv', 4096)
+    items = disk_audit.scan_tree([str(tmp_path)])
+    hit = next(i for i in items if i['path'].endswith('movie.mkv'))
+    assert '视频' in hit['what']
+    assert '看不出' in hit['what']
+    assert any('最后修改于' in e for e in hit['evidence'])
+    assert '自己判断' not in hit['advice']
+
+
+def test_scan_tree_big_file_without_known_ext_stays_honest(tmp_path,
+                                                           monkeypatch):
+    monkeypatch.setattr(disk_audit, 'BIG_FILE_THRESHOLD', 1024)
+    _touch(tmp_path / 'weird.xyzzy', 4096)
+    items = disk_audit.scan_tree([str(tmp_path)])
+    hit = next(i for i in items if i['path'].endswith('weird.xyzzy'))
+    assert hit['what'] == '说不出用途的大文件'
+
+
+def test_scan_tree_ext_rule_carries_clues(tmp_path):
+    """后缀命中的 C 级文件同样要带时间与占用，别只报「后缀匹配」。"""
+    f = tmp_path / 'old.iso'
+    _touch(f, 300 * 1024 * 1024, mtime=1_000_000)
+    items = disk_audit.scan_tree([str(tmp_path)])
+    hit = next(i for i in items if i['path'].endswith('old.iso'))
+    joined = '\n'.join(hit['evidence'])
+    assert '后缀是 .iso' in joined
+    assert '最后修改于' in joined
+    assert '没有程序占用' in joined

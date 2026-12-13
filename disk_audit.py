@@ -178,6 +178,165 @@ def _on_drive(path, root):
 
 
 # ============================================================
+# 判断线索（B/C 级专用：把「你自己判断」换成用户答得出的问题）
+# ============================================================
+# 普通用户认不出 ext4.vhdx 是什么，也认不出 .pth 和 .ckpt 的区别，
+# 但他一定答得出「我最近还用不用它」。所以 C 级不该问「这是什么文件」，
+# 该给两个他自己就知道答案的事实：多久没动过、现在有没有程序占着。
+#
+# B 级也一起给：「删了要重建」的判据同样是「还用不用」，而且盘上最大的
+# 那一块 .vhdx 正是 B 级——漏掉它，这套线索就等于没用。
+JUDGE_LEVELS = ('B', 'C')
+
+BUSY_TEXT = {
+    'busy': '现在有程序正占着它——要用它，得先关掉那个程序',
+    'free': '当前没有程序占用它',
+    'cloud': '这是网盘「仅在线」文件，本地没有实体，删的是云端的',
+    'gone': '扫描这会儿它已经不在了（可能刚被删掉）',
+    # 'unknown' 故意不给文案：分不清就说不知道，不编一句像模像样的话
+}
+
+# 兜底大文件连类型都说不出来，按后缀粗分一层，比只写「一个大文件」有用。
+# 认不出就返回 None，让上层老实说「说不出用途」。
+_KIND_BY_EXT = {
+    '.mkv': '视频', '.mp4': '视频', '.avi': '视频', '.mov': '视频',
+    '.wmv': '视频', '.flv': '视频',
+    '.zip': '压缩包', '.7z': '压缩包', '.rar': '压缩包', '.tar': '压缩包',
+    '.gz': '压缩包',
+    '.bin': '二进制数据', '.dat': '数据', '.bak': '备份', '.old': '备份',
+    '.db': '数据库', '.sqlite': '数据库', '.mdb': '数据库',
+    '.log': '日志', '.etl': '日志', '.dmp': '崩溃转储',
+    '.pak': '游戏资源', '.vpk': '游戏资源', '.bundle': '游戏资源',
+    '.img': '磁盘镜像', '.qcow2': '虚拟机磁盘',
+    '.gguf': 'AI 模型', '.onnx': 'AI 模型', '.pt': 'AI 模型',
+    '.pdf': 'PDF 文档', '.psd': '设计稿', '.ai': '设计稿',
+    '.blend': '3D 工程', '.fbx': '3D 资源',
+}
+
+
+def _busy_state(path, st=None):
+    """这个文件现在能不能动：busy / free / unknown / cloud / gone。
+
+    只读红线的边界就在这里：借 O_RDWR 打开一次，只为问操作系统一句
+    「有人拿着吗」，拿到答案立刻关闭——不写一个字节，不改内容，
+    也不改修改时间。
+
+    为什么不用 Restart Manager：它要起 COM 会话、要展开目录，秒级开销
+    换来的信息（到底是哪个进程）用户其实用不上。他要知道的只有
+    「现在动它会不会出事」，一句「有程序占着」就够他停手了。
+
+    为什么不是一个布尔值：
+        共享冲突（WinError 32）→ busy，有进程正占着，此刻动它必然失败
+        能打开                → free，当前没有进程独占
+        拒绝访问（WinError 5）→ unknown，可能只是只读属性，也可能被占用，
+                                错误码分不开这两种原因，就不猜
+    还有一个坚决不探的情形：网盘「仅在线」文件一打开就会触发下载，
+    为了判断能不能删先拉几十 GB 回本地，比不判断糟得多。所以先看属性。
+    """
+    if st is not None and _is_cloud_stat(st):
+        return 'cloud'
+    try:
+        if os.path.isdir(path):
+            return 'unknown'        # 目录没有「被占用」这个概念，不假装有
+        os.close(os.open(path, os.O_RDWR))
+        return 'free'
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 32:
+            return 'busy'
+        if not os.path.exists(path):
+            return 'gone'           # 扫描过程中被删了，这本身就是信息
+        return 'unknown'
+
+
+def _guess_kind(name):
+    """按后缀粗分类；猜不出返回 None。"""
+    ext = os.path.splitext(name or '')[1].lower()
+    return _KIND_BY_EXT.get(ext)
+
+
+def _recent_mtime(path, max_depth=2, max_entries=2000):
+    """浅扫目录，找里面最新被改动过的文件的 mtime。
+
+    为什么不看目录自己的 mtime：`AppData\\Local\\Packages` 的 mtime 天天在变
+    （别的应用不停在往里加子目录），据此说「它两小时前刚动过」会把用户
+    吓住；反过来一个装满旧文件的项目目录，只要没人增删子项，mtime 就永远
+    停在很久以前。目录节点的 mtime 只回答「最近有没有人往里加/删东西」，
+    不回答「里面的东西还在不在用」——而后者才是用户要的答案。
+
+    为什么不全递归：uv 缓存这种目录能装几十万文件，全扫会把预算吃光，
+    而这一步只是为了回答一个问题。深两层、最多看 2000 个条目足够——
+    越靠近根的文件越能说明这个目录最近有没有人碰。
+    """
+    newest = None
+    seen = 0
+    stack = [(path, 0)]
+    while stack and seen < max_entries:
+        cur, depth = stack.pop()
+        try:
+            it = os.scandir(cur)
+        except OSError:
+            continue
+        with it:
+            for entry in it:
+                seen += 1
+                if seen >= max_entries:
+                    break
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if _is_reparse_stat(st):
+                    continue
+                if _is_dir_stat(st):
+                    if depth < max_depth:
+                        stack.append((entry.path, depth + 1))
+                    continue
+                if _is_cloud_stat(st):
+                    continue        # 云占位文件的时间戳不代表本地在用
+                if newest is None or st.st_mtime > newest:
+                    newest = st.st_mtime
+    return newest
+
+
+def _judge_clues(path, st=None):
+    """B/C 级的判断线索：两个用户一定答得出的事实。
+
+    不给「这是什么」的鉴定结论——那需要认识文件格式，普通用户做不到。
+    给的是「多久没动过」和「有没有程序占着」，用户凭这两条就能回答
+    「我还用不用它」这个他本来就知道答案的问题。
+
+    目录给两个时间，短的比长的有用：
+        目录最后增删于 X  —— 最近有没有人往里加过东西
+        里面最新改动也在 X —— 里面的东西到底还在不在动
+    两个都旧，基本就可以下决心；一新一旧，说明里面还有活物，别动。
+    """
+    info = st
+    if info is None:
+        try:
+            info = os.stat(path)
+        except OSError:
+            return []
+    try:
+        mtime = info.st_mtime
+    except AttributeError:
+        return []
+
+    clues = []
+    if os.path.isdir(path):
+        clues.append('目录最后增删于 ' + human_age(time.time() - mtime))
+        recent = _recent_mtime(path)
+        if recent is not None:
+            clues.append('里面最新改动的文件也在 '
+                         + human_age(time.time() - recent))
+    else:
+        clues.append('最后修改于 ' + human_age(time.time() - mtime))
+    text = BUSY_TEXT.get(_busy_state(path, st))
+    if text:
+        clues.append(text)
+    return clues
+
+
+# ============================================================
 # L1：已知位置（环境变量 + Known Folder，跨机器可用）
 # ============================================================
 class _GUID(ctypes.Structure):
@@ -268,7 +427,8 @@ def _resolve(hint, root='C:/'):
 # 每一级说的是「删了会怎样」，不是「能不能删」：
 #   A 随时可删   —— 删了系统/软件自己会重建
 #   B 删了要重建 —— 能删，但要等它重新下载/编译一会儿
-#   C 你自己判断 —— 我们只报告位置和大小，不下结论
+#   C 看线索定   —— 我们给不出结论，但给得出「多久没动 + 谁占着」；
+#                    用户凭这两条回答「还用不用」，不需要认识文件格式
 #   D 只能搬或关 —— 删了会出事，正确出路是迁走或关掉那个功能
 #   E 动不得     —— 系统本体和已装软件，删不能删、搬也搬不走，只报体积
 #
@@ -284,7 +444,7 @@ ACTION_TEXT = {
     'move': '搬到别的盘（不是删）',
     'disable': '关掉那个功能（随时能开回来）',
     'keep': '不用管',
-    'judge': '先确认再决定',
+    'judge': '看下面的线索再定',
 }
 
 # ------------------------------------------------------------
@@ -661,7 +821,8 @@ PATTERN_RULES = {
         'label': 'build（可能是构建输出）',
         'level': 'C',
         'what': '名字叫 build 的目录，绝大多数是编译输出，也可能是软件自带资源',
-        'advice': '先确认它属于哪个项目再决定，别直接删',
+        'advice': '往下看线索：同一层有工程文件，说明这是某个项目的编译产物，'
+                  '删了下次构建会重新生成；看不到工程文件，就别动它',
         'project_marks': ('.git', 'package.json', 'pyproject.toml',
                           'CMakeLists.txt', 'Cargo.toml', 'pom.xml'),
         'require_marks': True,
@@ -670,7 +831,8 @@ PATTERN_RULES = {
         'label': 'dist（可能是打包输出）',
         'level': 'C',
         'what': '打包产物目录，通常是可重新生成的',
-        'advice': '先确认它属于哪个项目再决定，别直接删',
+        'advice': '往下看线索：同一层有工程文件，说明这是某个项目的打包产物，'
+                  '删了下次打包会重新生成；看不到工程文件，就别动它',
         'project_marks': ('.git', 'package.json', 'pyproject.toml',
                           'Cargo.toml', 'setup.py'),
         'require_marks': True,
@@ -694,7 +856,8 @@ EXT_RULES = {
         'level': 'C',
         'group': 'software',
         'what': '虚拟机硬盘文件',
-        'advice': '确认是哪台虚拟机在用，别直接删',
+        'advice': '虚拟机硬盘。往下看线索：如果「很久没动过」且「没有程序占着」，'
+                  '基本就是台不用的旧虚拟机；要留就搬到别的盘，别直接删',
         'min_size': 200 * 1024 * 1024,
     },
     '.vmdk': {
@@ -702,7 +865,8 @@ EXT_RULES = {
         'level': 'C',
         'group': 'software',
         'what': 'VMware 虚拟机硬盘',
-        'advice': '确认是哪台虚拟机在用，别直接删',
+        'advice': '虚拟机硬盘。往下看线索：如果「很久没动过」且「没有程序占着」，'
+                  '基本就是台不用的旧虚拟机；要留就搬到别的盘，别直接删',
         'min_size': 200 * 1024 * 1024,
     },
     '.iso': {
@@ -710,7 +874,8 @@ EXT_RULES = {
         'level': 'C',
         'group': 'cache',
         'what': '光盘镜像，通常是系统安装盘或软件安装盘',
-        'advice': '装完就没用了，但请自己确认是哪一张',
+        'advice': '装完就用不上了。打开所在文件夹看一眼文件名，'
+                  '通常就知道它是哪一张盘——那一步比看这个数字有用',
         'min_size': 100 * 1024 * 1024,
     },
     '.msi': {
@@ -718,7 +883,8 @@ EXT_RULES = {
         'level': 'C',
         'group': 'cache',
         'what': '软件安装包，装完通常不再需要',
-        'advice': '删了以后要重装得重新下载；不确定就先留着',
+        'advice': '那软件早就装好、现在用得好好的话，这个包就没用了；'
+                  '留着它是为了以后重装省一次下载',
         'min_size': 100 * 1024 * 1024,
     },
     '.safetensors': {
@@ -726,7 +892,8 @@ EXT_RULES = {
         'level': 'C',
         'group': 'develop',
         'what': 'AI 模型权重文件',
-        'advice': '确认这个模型还在用；不用的可以删或搬到别的盘',
+        'advice': 'AI 模型文件。往下看线索：很久没动过、也没有程序占着，'
+                  '基本就是不用了；要留就搬到别的盘',
         'min_size': 200 * 1024 * 1024,
     },
     '.ckpt': {
@@ -734,7 +901,8 @@ EXT_RULES = {
         'level': 'C',
         'group': 'develop',
         'what': 'AI 训练检查点',
-        'advice': '确认这个模型还在用；不用的可以删或搬到别的盘',
+        'advice': 'AI 训练过程中存的检查点，通常只为续训用。'
+                  '训练都已经结束了的话，它就没用了；要留就搬到别的盘',
         'min_size': 200 * 1024 * 1024,
     },
     '.pth': {
@@ -742,7 +910,8 @@ EXT_RULES = {
         'level': 'C',
         'group': 'develop',
         'what': 'PyTorch 模型权重',
-        'advice': '确认这个模型还在用；不用的可以删或搬到别的盘',
+        'advice': 'AI 模型文件。往下看线索：很久没动过、也没有程序占着，'
+                  '基本就是不用了；要留就搬到别的盘',
         'min_size': 200 * 1024 * 1024,
     },
 }
@@ -875,7 +1044,7 @@ def _has_sibling_ext(path, ext):
 def _classify_dir(path, name, rule, deadline=None):
     """给一个命中名字模式的目录出结论；返回 None 表示「不算数」。"""
     siblings = _sibling_names(path)
-    evidence = [f'目录名匹配 {name}']
+    evidence = [f'它叫 {name} 这个名字']
     orphan = False
 
     marks = rule.get('project_marks')
@@ -904,11 +1073,10 @@ def _classify_dir(path, name, rule, deadline=None):
             orphan = True
             evidence.append(rule.get('orphan_note', f'同级没有 {sibling_ext}'))
 
-    try:
-        mtime = os.stat(path).st_mtime
-        evidence.append('最后修改 ' + human_age(time.time() - mtime))
-    except OSError:
-        pass
+    # 时间说法统一走 _judge_clues。A 级不需要「还用不用」这层判断，
+    # 浅扫目录纯属浪费预算，跳过。
+    if rule['level'] in JUDGE_LEVELS:
+        evidence += _judge_clues(path)
 
     size = dir_size(path, deadline)
     if size <= 0:
@@ -994,6 +1162,10 @@ def scan_known(deadline=None, progress=None, root='C:/'):
                            '「仅在线」文件，本来就不占本地')
                 evidence.append(
                     f'仅在线文件 {format_size(info["cloud_bytes"])}，未计入本地')
+            # B/C 级「要不要留」的答案从来不在这段路径说明里，而在
+            # 「多久没动 + 有没有程序占着」——补在后面，一条都别落下
+            if rule['level'] in JUDGE_LEVELS:
+                evidence += _judge_clues(path)
 
             item = {
                 'path': path,
@@ -1174,6 +1346,11 @@ def scan_tree(roots=None, deadline=None, progress=None,
                     rule = EXT_RULES.get(ext)
                     if rule is not None:
                         if st.st_size >= rule.get('min_size', 0):
+                            # 「后缀匹配 .pth」对用户等于没说，换成他自己
+                            # 答得出的那两条（多久没动、有没有程序占着）
+                            evidence = [f'后缀是 {ext} 的文件']
+                            if rule['level'] in JUDGE_LEVELS:
+                                evidence += _judge_clues(entry.path, st)
                             item = {
                                 'path': entry.path,
                                 'name': rule['label'],
@@ -1182,25 +1359,31 @@ def scan_tree(roots=None, deadline=None, progress=None,
                                 'group': rule.get('group', 'unknown'),
                                 'what': rule['what'],
                                 'advice': rule['advice'],
-                                'evidence': [f'文件后缀匹配 {ext}'],
+                                'evidence': evidence,
                                 'orphan': False,
                                 'source': 'pattern',
                             }
                             items.append(item)
                             _emit(progress, item)
                     elif st.st_size >= BIG_FILE_THRESHOLD:
+                        # 兜底这一层什么都不知道，就别假装在给建议。
+                        # 旧文案「要不要留由你自己判断」把「我不知道」说成了
+                        # 「你该知道」——用户既没拿到信息，也没拿到动作。
+                        kind = _guess_kind(name)
                         big_files.append({
                             'path': entry.path,
                             'name': name,
                             'size': st.st_size,
                             'level': 'C',
-                            'what': '一个大文件',
-                            'advice': '只报告位置和大小，要不要留由你自己判断',
-                            'evidence': [
-                                f'单个文件 {format_size(st.st_size)}',
-                                '最后修改 '
-                                + human_age(time.time() - st.st_mtime),
-                            ],
+                            'what': (f'看不出用途的{kind}文件' if kind
+                                     else '说不出用途的大文件'),
+                            'advice': '名字和位置都看不出它是干什么用的。'
+                                      '最省事的办法是先「打开所在文件夹」'
+                                      '看一眼：如果它躺在一个你认识的文件夹里，'
+                                      '就按那个东西的规矩处理；'
+                                      '完全不认识就先别动。',
+                            'evidence': [f'单个文件 {format_size(st.st_size)}']
+                                        + _judge_clues(entry.path, st),
                             'orphan': False,
                             'source': 'bigfile',
                         })
