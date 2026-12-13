@@ -45,6 +45,7 @@ class OrbitMixin:
         ('日程表', '_show_schedule', 'calendar'),
         ('历史所有', '_show_table', 'list'),
         ('键盘热力图', '_show_heatmap', 'grid'),
+        ('剪贴板夹', '_toggle_clipboard', 'clip'),
         ('琥珀', '_show_vault', 'diamond'),
         ('翻译', '_show_translate', 'text'),
         ('C 盘体检', '_show_disk_audit', 'disc'),
@@ -148,8 +149,15 @@ class OrbitMixin:
                 d.rounded_rectangle([cx + dx*u, cy + dy*u,
                                      cx + (dx+5)*u, cy + (dy+5)*u],
                                     radius=u, fill=ink)
-        elif kind == 'diamond':
-            d.line([cx, cy-8*u, cx+8*u, cy, cx, cy+8*u,
+        elif kind == 'clip':
+            # 剪贴板：一块板 + 顶部小夹子
+            d.rounded_rectangle([cx - 7*u, cy - 5*u, cx + 7*u, cy + 8*u],
+                                radius=2*u, outline=ink, width=w)
+            d.rounded_rectangle([cx - 4*u, cy - 9*u, cx + 4*u, cy - 4*u],
+                                radius=u, fill=ink)
+            d.line([cx - 5*u, cy + 1*u, cx + 5*u, cy + 1*u], fill=ink, width=w)
+            d.line([cx - 5*u, cy + 5*u, cx + 2*u, cy + 5*u], fill=ink, width=w)
+        elif kind == 'diamond':            d.line([cx, cy-8*u, cx+8*u, cy, cx, cy+8*u,
                     cx-8*u, cy, cx, cy-8*u], fill=ink, width=w, joint='curve')
         elif kind == 'disc':
             d.ellipse([cx-8*u, cy-8*u, cx+8*u, cy+8*u], outline=ink, width=w)

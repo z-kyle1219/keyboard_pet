@@ -13,6 +13,7 @@
 - DiskMixin       C 盘体检（只读：识别 + 报路径，不删不动）
 - VaultMixin      琥珀（密码存储：搜索 + 解密显示）
 - TranslateMixin  翻译（热键快译 + 输入框）
+- ClipboardMixin  剪贴板夹（栈：最新在前，选中即粘贴）
 
 对外接口保持 `from pet_ui import PetApp` 不变，UI 行为与拆分前一致。
 """
@@ -38,6 +39,7 @@ from pet_ui.schedule import ScheduleMixin
 from pet_ui.table import TableMixin
 from pet_ui.vault_ui import VaultMixin
 from pet_ui.translate_ui import TranslateMixin
+from pet_ui.clipboard_ui import ClipboardMixin
 from pet_ui.weather_popup import WeatherMixin
 from pet_ui.theme import TRANSPARENT
 
@@ -45,7 +47,7 @@ from pet_ui.theme import TRANSPARENT
 class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
               ScheduleMixin, WeatherMixin,
               MinimizeMixin, DiskMixin, VaultMixin, TranslateMixin,
-              OrbitMixin):
+              ClipboardMixin, OrbitMixin):
     def __init__(self, root, manager):
         self.root = root
         self.manager = manager
@@ -111,6 +113,16 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
         self._translate_pending = 0       # 请求令牌（只认最后一次）
         self._translate_hotkey = None     # pynput GlobalHotKeys 监听器
         self._translate_last_hit = 0.0    # 热键节流时间戳
+        # ---------- 剪贴板夹 ----------
+        self._clip_win = None             # 面板窗口（防叠加）
+        self._clip_canvas = None          # 面板画布
+        self._clip_photo = None           # 面板图像（防 GC）
+        self._clip_stack = None           # 栈本体（start_clipboard 创建）
+        self._clip_watcher = None         # 轮询线程
+        self._clip_hotkey = None          # 热键监听
+        self._clip_sel = 0                # 当前选中下标（0 = 最新）
+        self._clip_offset = 0             # 列表滚动起点
+        self._clip_thumbs = {}            # 图片缩略图缓存
         self._setup_window()
         self._load_icon()
 
@@ -211,6 +223,9 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
             self._place_translate_win()
         if getattr(self, '_translate_result_win', None) is not None:
             self._place_result_win()
+        # 让剪贴板夹面板跟随桌宠
+        if getattr(self, '_clip_win', None) is not None:
+            self._place_clipboard_win()
         # 让关机提醒气泡跟随桌宠
         sw = getattr(self, '_shutdown_win', None)
         if sw is not None:

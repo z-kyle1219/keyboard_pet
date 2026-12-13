@@ -3,6 +3,7 @@
 统计口径（已定稿）：仅键盘，任意键按下 +1，修饰键也算，鼠标不计。
 """
 import threading
+import time
 from datetime import datetime
 
 import db
@@ -52,6 +53,9 @@ class CountManager:
         self._key_counts = db.get_key_counts(self._today)
         # 订阅者：每次按键时收到 (key_name)，供热力图等实时响应。
         self._listeners = []
+        # 静默窗口截止时刻（monotonic）。程序自己模拟的按键在这个窗口内不计入，
+        # 否则「自动粘贴」按一次 Ctrl+V 会凭空给自己的统计加 4 次击键。
+        self._mute_until = 0.0
 
     def add_listener(self, fn):
         """注册一个按键回调 fn(key_name)。
@@ -68,6 +72,22 @@ class CountManager:
             if fn in self._listeners:
                 self._listeners.remove(fn)
 
+    def mute(self, seconds=0.35):
+        """开一个静默窗口：接下来 seconds 秒内的按键不计入统计。
+
+        只给「程序自己模拟按键」用（自动粘贴发出去的 Ctrl+V）。
+        取较晚的那个截止时刻，而不是直接赋值——连续两次粘贴时，
+        后一次不该把前一次还没走完的窗口截短。
+        """
+        with self._lock:
+            until = time.monotonic() + max(0.0, float(seconds))
+            if until > self._mute_until:
+                self._mute_until = until
+
+    def muted(self):
+        """当前是否处在静默窗口内（调试与测试用）。"""
+        return time.monotonic() < self._mute_until
+
     def _notify(self, key_name):
         """在锁外通知所有订阅者（避免持有锁时回调产生死锁/重入）。"""
         for fn in list(self._listeners):
@@ -83,9 +103,14 @@ class CountManager:
         与单击效果一致（均计入）。
         在 +1 前先做跨天前置检查：若日期已变，归档旧的一天再计数，
         避免依赖 midnight_loop 线程可能因休眠/挂起而漏滚动。
+
+        处在静默窗口内时直接返回：那是程序自己发出去的按键（如自动粘贴），
+        不是用户敲的，不该算进统计，也不该触发按键订阅者。
         """
         notified_key = None
         with self._lock:
+            if time.monotonic() < self._mute_until:
+                return
             now = self._now()
             if now != self._today:
                 # 跨天：先归档旧的一天，再开启新的一天
