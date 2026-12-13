@@ -68,6 +68,13 @@ def main():
     except Exception:
         logger.exception('翻译热键启动失败（不影响主流程）')
 
+    # 剪贴板夹：轮询监听 + Ctrl+Alt+V 取用热键（面板从桌宠菜单打开）
+    # 内容只在内存，退出时整栈丢弃
+    try:
+        app.start_clipboard()
+    except Exception:
+        logger.exception('剪贴板夹启动失败（不影响主流程）')
+
     # 后台线程：天气播报
     # show 在天气线程里被调用，必须用 root.after 甩回主线程再碰界面
     weather_state = WeatherState()
@@ -90,6 +97,10 @@ def main():
         key_listener.stop()
         try:
             app.stop_translate_hotkey()
+        except Exception:
+            pass
+        try:
+            app.stop_clipboard()
         except Exception:
             pass
         manager.persist()  # 退出前把当前次数落库
