@@ -153,6 +153,26 @@ INK_LINE = '#888780'        # 密码区左侧细线
 INK_INK = '#2C2C2A'         # 亮底上的深字（按钮文字）
 INK_DANGER = '#F09595'      # 悬停关闭（柔红）
 
+# ============================================================
+# 左键入口 · 轨道卡片面板（ORBIT：浅底 + 白色卡片沿弧错位）
+# ============================================================
+# 与上面几套刻意区分：入口面板是「桌面级导航」，做浅色、低对比、无描金，
+# 让八张卡片自己靠阴影和错位形成层次，不靠颜色抢戏。
+ORBIT_BG = '#eef1f6'            # 面板底（冷调浅灰）
+ORBIT_CARD = '#ffffff'          # 卡片底
+ORBIT_BORDER = '#e3e7ee'        # 圆钮描边
+ORBIT_SHADOW = (15, 23, 42)     # 卡片投影色（扁平化时按 alpha 混进面板底）
+ORBIT_TEXT = '#33363d'          # 卡片标题
+ORBIT_MUTED = '#9aa1ad'         # 面板小标题 / 图标描边
+ORBIT_ICON_BG = '#f3f5f9'       # 图标方块底
+ORBIT_ICON_INK = '#8b929e'      # 图标笔画
+# 悬停（当前指向的那张卡）
+ORBIT_ACTIVE_BG = '#e8f4fd'
+ORBIT_ACTIVE_BORDER = '#9fd6f2'
+ORBIT_ACTIVE_TEXT = '#3f7f9f'
+ORBIT_ACTIVE_ICON_BG = '#d6ecfa'
+ORBIT_ACTIVE_ICON_INK = '#2f7fa3'
+
 
 # ---------- 桌宠渲染与动画参数 ----------
 IDLE_FRAMES = 10          # 呼吸循环帧数
