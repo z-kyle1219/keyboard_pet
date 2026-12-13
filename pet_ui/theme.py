@@ -116,26 +116,26 @@ def tint(color, base, ratio=0.18):
 # ============================================================
 # 气泡主题（鎏金国潮 gold）
 # ============================================================
-BUBBLE_BG = '#161009'          # 玄黑底
-BUBBLE_BORDER = '#6b5220'      # 描金外框
-BUBBLE_INNER = '#2a1f0c'       # 内层细线
+BUBBLE_BG = UI_CARD
+BUBBLE_BORDER = UI_BORDER
+BUBBLE_INNER = UI_CARD_HOVER
 BUBBLE_GOLD = '#e8b64c'        # 主金
 BUBBLE_GOLD_LIGHT = '#f0d68a'  # 亮金（渐变亮端 / 揭示徽章文字）
 BUBBLE_GOLD_DARK = '#3a2600'   # 金底上的深字
 BUBBLE_EDGE = '#b98a2e'        # 金块描边
 BUBBLE_RED = '#c0392b'         # 昨日冠军（朱红）
-BUBBLE_TEXT = '#e8dcc0'        # 正文
+BUBBLE_TEXT = UI_TEXT
 
 # ============================================================
 # 关机提醒气泡主题（渐变粉卡，粉→浅紫柔和过渡）
 # ============================================================
-TIP_BG = '#ffd6e4'            # 底色回退值（渐变画失败时用）
-TIP_GRAD_FROM = '#ffd6e4'     # 渐变起点（左上，柔粉）
-TIP_GRAD_TO = '#e8d5f5'       # 渐变终点（右下，浅紫）
-TIP_TEXT = '#7a2e5c'          # 正文深紫红
-TIP_BTN = '#ffffff'           # 按钮白底
-TIP_BTN_HOVER = '#ffeef4'     # 按钮悬停（极浅粉）
-TIP_BTN_TEXT = '#c2366b'      # 按钮文字深粉
+TIP_BG = UI_CARD
+TIP_GRAD_FROM = UI_CARD
+TIP_GRAD_TO = UI_BG
+TIP_TEXT = UI_TEXT
+TIP_BTN = UI_CARD_HOVER
+TIP_BTN_HOVER = UI_BORDER
+TIP_BTN_TEXT = UI_ACCENT
 TIP_RADIUS = 18               # 大圆角
 
 # ============================================================

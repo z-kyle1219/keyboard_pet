@@ -7,7 +7,7 @@ from tkinter import ttk
 
 import db
 from logger import logger
-from pet_ui.theme import PRIMARY_DARK, TEXT_DARK, TEXT_MUTED
+from pet_ui.theme import UI_ACCENT, UI_BG, UI_CARD, UI_CARD_HOVER, UI_MUTED, UI_TEXT
 
 
 class TableMixin:
@@ -31,34 +31,34 @@ class TableMixin:
         top = tk.Toplevel(self.root)
         top.title(f'点击次数历史 — {title}')
         top.attributes('-topmost', True)
-        top.config(bg='white')
+        top.config(bg=UI_BG)
         top.resizable(False, False)
         # 先藏后显：构建期间不映射，避免闪现默认浅色空壳
         top.withdraw()
 
-        # 顶部：今天次数 + 标题（黑白头部，不再用粉色）
+        # 顶部：今天次数 + 标题
         # 注意：不再用 pack_propagate(False)+固定高度，避免文字被裁切
-        header = tk.Frame(top, bg='#1f1f1f')
+        header = tk.Frame(top, bg=UI_CARD)
         header.pack(fill='x')
         tk.Label(
             header, text='今天的点击',
             font=('Microsoft YaHei UI', 12, 'bold'),
-            bg='#1f1f1f', fg='white',
+            bg=UI_CARD, fg=UI_TEXT,
         ).pack(side='left', padx=(18, 10), pady=16)
         tk.Label(
             header, text=f'{today_count} 次',
             font=('Segoe UI', 20, 'bold'),
-            bg='#1f1f1f', fg='white',
+            bg=UI_CARD, fg=UI_ACCENT,
         ).pack(side='left', padx=(0, 18), pady=10)
 
         # 副标题：展示的区间
         tk.Label(
-            top, text=title, bg='white', fg=TEXT_MUTED,
+            top, text=title, bg=UI_BG, fg=UI_MUTED,
             font=('Microsoft YaHei UI', 10),
         ).pack(pady=(10, 2))
 
         # 表格容器（固定大小，让三列完整展示）
-        frame = tk.Frame(top, bg='white')
+        frame = tk.Frame(top, bg=UI_BG)
         frame.pack(padx=14, pady=(0, 14))
         frame.config(width=500, height=420)
         frame.pack_propagate(False)
@@ -70,16 +70,19 @@ class TableMixin:
             style.configure(
                 'Pet.Treeview',
                 font=('Microsoft YaHei UI', 11),
-                rowheight=32, background='#fafafa', fieldbackground='#fafafa',
-                foreground=TEXT_DARK,
+                rowheight=32, background=UI_CARD, fieldbackground=UI_CARD,
+                foreground=UI_TEXT,
             )
             style.configure(
                 'Pet.Treeview.Heading',
                 font=('Microsoft YaHei UI', 11, 'bold'),
-                background='#1f1f1f', foreground='white',
+                background=UI_CARD, foreground=UI_TEXT,
             )
+            style.map('Pet.Treeview',
+                      background=[('selected', UI_CARD_HOVER)],
+                      foreground=[('selected', UI_TEXT)])
             style.map('Pet.Treeview.Heading',
-                      background=[('active', '#3a3a3a')])
+                      background=[('active', UI_CARD_HOVER)])
         except Exception:
             logger.exception('表格样式设置失败，使用默认样式')
 
@@ -94,10 +97,10 @@ class TableMixin:
         tree.column('mvp', width=200, anchor='center')
 
         # 隔行变色
-        tree.tag_configure('odd', background='#ffffff')
-        tree.tag_configure('even', background='#f3f3f3')
-        tree.tag_configure('mvp', foreground=PRIMARY_DARK)
-        tree.tag_configure('blind', foreground='#b5790b')  # 盲盒「?」用金色
+        tree.tag_configure('odd', background=UI_CARD)
+        tree.tag_configure('even', background=UI_BG)
+        tree.tag_configure('mvp', foreground=UI_ACCENT)
+        tree.tag_configure('blind', foreground=UI_MUTED)
 
         # 滚动条（纵向 + 横向，防止长键名/MVP文案被截断）
         vsb = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
