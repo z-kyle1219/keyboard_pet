@@ -378,11 +378,16 @@ class DiskMixin:
             logger.warning('C 盘体检结果缓存写入失败（不影响本次结果）')
 
     def _disk_fill_table(self, items):
-        """按体积重排后铺进表格。"""
+        """按动手顺序铺进表格（等级优先，同档体积优先）。
+
+        排序口径必须和 audit 共用一份：缓存那次是从 result['items'] 铺的，
+        真扫那次是重新排的——两边各写一套，用户会看到「缓存打开的表格
+        和刚扫完的表格顺序不一样」，这种不一致比排错更让人不信数字。
+        """
         tree = self._disk_tree
         for iid in tree.get_children():
             tree.delete(iid)
-        ordered = sorted(items, key=lambda x: (x['size'] or 0), reverse=True)
+        ordered = disk_audit.sort_items(items)
         self._disk_items = ordered
         self._disk_seen = {it.get('path') for it in ordered if it.get('path')}
         for index, item in enumerate(ordered, start=1):

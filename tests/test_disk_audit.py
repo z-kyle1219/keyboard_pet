@@ -972,3 +972,79 @@ def test_scan_tree_ext_rule_carries_clues(tmp_path):
     assert '后缀是 .iso' in joined
     assert '最后修改于' in joined
     assert '没有程序占用' in joined
+
+
+# ---------------------------------------------------------------- 排序口径
+# 这张表是给「盘红了、想马上腾地方」的人看的。第一行必须是他现在就能
+# 动手又不用操心的东西，而不是盘上最大的那个 pagefile。
+def _fake(level, size, name=None):
+    return {'level': level, 'size': size, 'name': name or str(level)}
+
+
+def test_sort_items_puts_actionable_levels_first():
+    items = [_fake('E', 35 * 1024 ** 3), _fake('D', 28 * 1024 ** 3),
+             _fake('C', 3 * 1024 ** 3), _fake('B', 20 * 1024 ** 3),
+             _fake('A', 2 * 1024 ** 3)]
+    assert [i['level'] for i in disk_audit.sort_items(items)] == \
+        ['A', 'B', 'C', 'D', 'E']
+
+
+def test_sort_items_biggest_first_within_same_level():
+    items = [_fake('A', 500 * 1024 ** 2), _fake('A', 10 * 1024 ** 3),
+             _fake('A', 2 * 1024 ** 3)]
+    sizes = [i['size'] for i in disk_audit.sort_items(items)]
+    assert sizes == sorted(sizes, reverse=True)
+
+
+def test_sort_items_keeps_unmeasured_item_in_its_level():
+    """没量到体积（None）不能因为拿不到数字就被挤到别的等级里去。"""
+    items = [_fake('B', 1024), _fake('A', None), _fake('A', 10),
+             _fake('C', 5)]
+    order = [(i['level'], i['size']) for i in disk_audit.sort_items(items)]
+    assert order == [('A', 10), ('A', None), ('B', 1024), ('C', 5)]
+
+
+def test_sort_items_handles_missing_level():
+    """盘面区域这类没有等级的条目垫底，但不能让排序炸掉。"""
+    items = [_fake(None, 10 ** 12), _fake('E', 1)]
+    assert [i['level'] for i in disk_audit.sort_items(items)] == ['E', None]
+
+
+def test_sort_items_does_not_mutate_input():
+    items = [_fake('E', 1), _fake('A', 2)]
+    original = list(items)
+    disk_audit.sort_items(items)
+    assert [i['level'] for i in items] == [i['level'] for i in original]
+
+
+def test_ui_uses_the_shared_sort():
+    """缓存铺表与真扫铺表必须同一口径，否则顺序会前后不一致。"""
+    import inspect
+    from pet_ui import disk_ui
+    src = inspect.getsource(disk_ui.DiskMixin._disk_fill_table)
+    assert 'sort_items' in src
+    assert 'sorted(' not in src
+
+def test_audit_returns_items_in_action_order(monkeypatch):
+    """audit 的返回值本身就得是排好的——缓存存的是它，不是 UI 的排序结果。
+
+    真扫一遍要几十秒，所以把四个扫描器换成固定产出，只验排序这一段。
+    """
+    def one(level, size, name):
+        item = _fake(level, size, name)
+        item['path'] = 'X:/' + name        # audit 用 path 去重，必须有
+        return item
+
+    monkeypatch.setattr(disk_audit, 'scan_system_dirs',
+                        lambda *a, **k: [one('E', 35 * 1024 ** 3, 'win')])
+    monkeypatch.setattr(disk_audit, 'scan_known',
+                        lambda *a, **k: ([one('B', 20 * 1024 ** 3, 'uv')], []))
+    monkeypatch.setattr(disk_audit, 'scan_root_big',
+                        lambda *a, **k: [one('D', 28 * 1024 ** 3, 'pagefile')])
+    monkeypatch.setattr(disk_audit, 'scan_tree',
+                        lambda *a, **k: [one('A', 3 * 1024 ** 3, 'temp')])
+    monkeypatch.setattr(disk_audit, 'disk_usage', lambda *a, **k: None)
+    monkeypatch.setattr(disk_audit, 'scan_top_regions', lambda *a, **k: [])
+
+    result = disk_audit.audit()
+    assert [i['level'] for i in result['items']] == ['A', 'B', 'D', 'E']
