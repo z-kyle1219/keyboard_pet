@@ -20,6 +20,7 @@
 硬编码的路径指向一个不存在的目录，功能就废了。所以路径表只做最后的兜底。
 """
 import ctypes
+import datetime
 import os
 import shutil
 import time
@@ -239,6 +240,59 @@ ACTION_TEXT = {
     'keep': '不用管',
     'judge': '先确认再决定',
 }
+
+# ------------------------------------------------------------
+# 归属维度：等级回答「删了会怎样」，归属回答「这是哪一类开销」
+# ------------------------------------------------------------
+# 两个维度互相独立，都要有：
+#   等级 → 决定敢不敢动（A 能删 / E 动不得）
+#   归属 → 决定值不值得动（开发环境总共 31G，逐条看是看不出来的）
+# 缺了归属，「哪类东西在吃我的盘」这个问题就答不了。
+GROUP_TEXT = {
+    'system': '系统本体',
+    'software': '已装软件',
+    'develop': '开发环境',
+    'cache': '缓存与临时文件',
+    'chat': '聊天与社交',
+    'personal': '个人文件',
+    'unknown': '未分类',
+}
+GROUP_ORDER = ('system', 'software', 'develop', 'cache', 'chat',
+               'personal', 'unknown')
+
+# 按 label 归类。label 是规则对用户显示的名字，也是稳定标识。
+# 测试 test_group_map_covers_all_known_rules 会钉住「新增规则必须归类」，
+# 所以改了 label 而忘了同步这里，测试会先红，不会静默掉进「未分类」。
+_GROUP_BY_LABEL = {
+    'uv 包缓存': 'develop',
+    'WSL / 商店应用数据': 'software',
+    'JetBrains IDE 数据': 'develop',
+    '系统临时文件': 'cache',
+    'Windows 更新缓存': 'cache',
+    'Windows 旧版本残留': 'system',
+    '崩溃转储文件': 'cache',
+    '浏览器缓存': 'cache',
+    'pip 下载缓存': 'develop',
+    'npm 下载缓存': 'develop',
+    'conda 包缓存': 'develop',
+    '微信 / QQ 聊天文件': 'chat',
+    'Docker 数据目录': 'develop',
+}
+
+
+def _group_of(item):
+    """一条结果属于哪个归属。认不出就是未分类——不猜。"""
+    explicit = item.get('group')
+    if explicit:
+        return explicit
+    source = item.get('source')
+    if source == 'known':
+        return _GROUP_BY_LABEL.get(item.get('name'), 'unknown')
+    if source == 'pattern':
+        return 'develop'        # node_modules / target / dist 都是构建产物
+    if source == 'rootfile':
+        return 'system'         # 休眠 / 页面文件 / 应用交换
+    return 'unknown'
 KNOWN_RULES = [
     # ---- AppData 常驻大户：排在最前，先量最费时的 ----
     # AppData 是 C 盘最集中的大户堆（实测单 uv 一家就能到 80G+），但它既不在
@@ -434,6 +488,7 @@ SYSTEM_DIRS = [
     {
         'label': 'Windows 本体（C:\\Windows）',
         'hints': [('env', 'SystemRoot'), ('windir', '')],
+        'group': 'system',
         'what': '系统本体：System32、驱动、组件库都在这里，占了 C 盘一大块',
         'advice': '不能删、不能搬。想让它变小只有两条路：系统自带的磁盘清理，'
                   '以及 Dism 清理组件存储（管理员权限，清完不能卸载已装更新）',
@@ -443,6 +498,7 @@ SYSTEM_DIRS = [
     {
         'label': '已装软件（Program Files）',
         'hints': [('env', 'ProgramFiles')],
+        'group': 'software',
         'what': '64 位程序都装在这里，包括浏览器、Office、各种工具',
         'advice': '不能整体删。要减只能卸载不用的软件（设置 → 应用 → 卸载），'
                   '或装新软件时把安装路径改到别的盘',
@@ -451,6 +507,7 @@ SYSTEM_DIRS = [
     {
         'label': '已装软件（Program Files (x86)）',
         'hints': [('env', 'ProgramFiles(x86)')],
+        'group': 'software',
         'what': '32 位程序装在这里；很多国产软件和旧版工具都在这一份',
         'advice': '同上：卸载不用的，或改安装路径。不要手工删目录，'
                   '会留下卸不干净的注册表残留',
@@ -459,6 +516,7 @@ SYSTEM_DIRS = [
     {
         'label': '软件共享数据（ProgramData）',
         'hints': [('env', 'ProgramData')],
+        'group': 'software',
         'what': '软件共用的数据：安装包缓存、杀毒病毒库、更新残留都在这里',
         'advice': '不能整体删。可以单独看里面的 Package Cache（装过软件的'
                   '安装包缓存，通常能清几个 G），但别动其他软件的数据目录',
@@ -548,6 +606,7 @@ EXT_RULES = {
     '.vhdx': {
         'label': '虚拟磁盘（.vhdx）',
         'level': 'B',
+        'group': 'develop',
         'what': 'WSL / Docker 的虚拟硬盘，系统里所有 Linux 数据都装在里面',
         'advice': '不能直接删。它只会涨不会缩——先 compact：'
                   'wsl --manage <发行版名> --set-sparse true；'
@@ -557,6 +616,7 @@ EXT_RULES = {
     '.vhd': {
         'label': '虚拟磁盘（.vhd）',
         'level': 'C',
+        'group': 'software',
         'what': '虚拟机硬盘文件',
         'advice': '确认是哪台虚拟机在用，别直接删',
         'min_size': 200 * 1024 * 1024,
@@ -564,6 +624,7 @@ EXT_RULES = {
     '.vmdk': {
         'label': '虚拟机磁盘（.vmdk）',
         'level': 'C',
+        'group': 'software',
         'what': 'VMware 虚拟机硬盘',
         'advice': '确认是哪台虚拟机在用，别直接删',
         'min_size': 200 * 1024 * 1024,
@@ -571,6 +632,7 @@ EXT_RULES = {
     '.iso': {
         'label': '系统镜像（.iso）',
         'level': 'C',
+        'group': 'cache',
         'what': '光盘镜像，通常是系统安装盘或软件安装盘',
         'advice': '装完就没用了，但请自己确认是哪一张',
         'min_size': 100 * 1024 * 1024,
@@ -578,6 +640,7 @@ EXT_RULES = {
     '.msi': {
         'label': '安装包（.msi）',
         'level': 'C',
+        'group': 'cache',
         'what': '软件安装包，装完通常不再需要',
         'advice': '删了以后要重装得重新下载；不确定就先留着',
         'min_size': 100 * 1024 * 1024,
@@ -585,6 +648,7 @@ EXT_RULES = {
     '.safetensors': {
         'label': '模型权重（.safetensors）',
         'level': 'C',
+        'group': 'develop',
         'what': 'AI 模型权重文件',
         'advice': '确认这个模型还在用；不用的可以删或搬到别的盘',
         'min_size': 200 * 1024 * 1024,
@@ -592,6 +656,7 @@ EXT_RULES = {
     '.ckpt': {
         'label': '模型权重（.ckpt）',
         'level': 'C',
+        'group': 'develop',
         'what': 'AI 训练检查点',
         'advice': '确认这个模型还在用；不用的可以删或搬到别的盘',
         'min_size': 200 * 1024 * 1024,
@@ -599,6 +664,7 @@ EXT_RULES = {
     '.pth': {
         'label': '模型权重（.pth）',
         'level': 'C',
+        'group': 'develop',
         'what': 'PyTorch 模型权重',
         'advice': '确认这个模型还在用；不用的可以删或搬到别的盘',
         'min_size': 200 * 1024 * 1024,
@@ -948,6 +1014,7 @@ def scan_system_dirs(deadline=None, progress=None, root='C:/'):
             'cloud_bytes': info['cloud_bytes'],
             'level': 'E',
             'action': 'keep',
+            'group': rule.get('group', 'unknown'),
             'what': rule['what'],
             'advice': rule['advice'],
             'evidence': evidence,
@@ -1028,6 +1095,7 @@ def scan_tree(roots=None, deadline=None, progress=None,
                                 'name': rule['label'],
                                 'size': st.st_size,
                                 'level': rule['level'],
+                                'group': rule.get('group', 'unknown'),
                                 'what': rule['what'],
                                 'advice': rule['advice'],
                                 'evidence': [f'文件后缀匹配 {ext}'],
@@ -1119,15 +1187,21 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET):
     items = unique
 
     # 等级 → 动作兜底：规则表没显式指定时，按等级推一个「下一步做什么」。
+    # 归属同理：没显式写的按来源推，推不出来就是「未分类」，不猜。
     for it in items:
         it.setdefault('action', ACTION_BY_LEVEL.get(it.get('level'), 'judge'))
+        if not it.get('group'):
+            it['group'] = _group_of(it)
 
     items.sort(key=lambda x: (x['size'] or 0), reverse=True)
     usage = disk_usage(root)
     by_level = {'A': 0, 'B': 0, 'C': 0, 'D': 0, 'E': 0}
+    by_group = {}
     for it in items:
+        size = it['size'] or 0
         by_level[it['level']] = (by_level.get(it['level'], 0)
-                                 + (it['size'] or 0))
+                                 + size)
+        by_group[it['group']] = by_group.get(it['group'], 0) + size
     return {
         'root': root,
         'total': usage[0] if usage else None,
@@ -1137,6 +1211,7 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET):
         'items': items,
         'off_drive': off_drive,
         'level_bytes': by_level,
+        'group_bytes': by_group,
         'truncated': _expired(deadline),
     }
 
@@ -1176,13 +1251,81 @@ def summary_line(result):
     return ' · '.join(parts) if parts else '没有发现明显的占用大户'
 
 
+def group_line(result):
+    """按归属汇总一句话（给界面顶部用），只列有体积的类别。"""
+    groups = (result or {}).get('group_bytes') or {}
+    ranked = sorted(((v, k) for k, v in groups.items() if v > 0),
+                    reverse=True)
+    if not ranked:
+        return ''
+    return ' · '.join(f'{GROUP_TEXT.get(k, k)} {format_size(v)}'
+                      for v, k in ranked)
+
+
+def _brief(name, limit=11):
+    """台账里名字要短：一行装得下才有用。"""
+    name = (name or '').replace('（', '(').replace('）', ')')
+    return name if len(name) <= limit else name[:limit] + '…'
+
+
+def ledger_line(result, actions=None, today=None):
+    """一条可复制的台账：下次复检的唯一依据。
+
+    没有这条东西，用户每次回来都是零起点——上次清了什么、释放多少、
+    哪个目录在反弹，全得重新交代一遍。所以格式必须固定、必须能粘贴进
+    备忘录一行装下。
+
+    字段顺序：日期 | 容量 | 已解释 | 归属分布 | 前三大户 | 动作
+    """
+    if not result:
+        return ''
+    day = today or datetime.date.today()
+    parts = [day.isoformat() if hasattr(day, 'isoformat') else str(day)]
+
+    total = result.get('total')
+    free = result.get('free')
+    health = result.get('health') or {}
+    if total and free is not None:
+        pct = free / total * 100
+        label = f'，{health["label"]}' if health.get('label') else ''
+        parts.append(f'C盘 {format_size(total)} 剩 {format_size(free)}'
+                     f'（{pct:.0f}%{label}）')
+    elif free is not None:
+        parts.append(f'剩 {format_size(free)}')
+
+    explained = sum((result.get('level_bytes') or {}).values())
+    if explained > 0:
+        parts.append(f'已解释 {format_size(explained)}')
+
+    groups = result.get('group_bytes') or {}
+    ranked = sorted(((v, k) for k, v in groups.items() if v > 0),
+                    reverse=True)[:4]
+    if ranked:
+        parts.append(' '.join(f'{GROUP_TEXT.get(k, k)}{format_size(v)}'
+                              for v, k in ranked))
+
+    tops = [it for it in (result.get('items') or [])
+            if isinstance(it, dict) and (it.get('size') or 0) > 0][:3]
+    if tops:
+        parts.append('前三 ' + ' / '.join(
+            f'{_brief(it.get("name"))} {format_size(it.get("size"))}'
+            for it in tops))
+
+    parts.append(f'动作 {actions or "未记录"}')
+    return ' | '.join(parts)
+
+
 # ============================================================
 # 命令行自测（不启界面）：python -m disk_audit
 # ============================================================
 if __name__ == '__main__':
     result = audit()
     print(summary_line(result))
+    print(group_line(result))
     for item in result['items']:
         print(f'[{item["level"]}] {format_size(item["size"]):>10}  '
               f'{item["name"]}')
         print(f'        {item["path"]}')
+    print()
+    print('台账（复制存进备忘录，下次贴回来做对比）：')
+    print(ledger_line(result))

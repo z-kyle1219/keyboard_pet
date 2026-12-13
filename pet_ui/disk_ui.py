@@ -85,6 +85,15 @@ class DiskMixin:
             padx=16, pady=8,
         ).pack(fill='x')
 
+        # 归属汇总：等级回答「敢不敢动」，归属回答「值不值得动」。
+        # 缺这一行，用户只能逐条看，看不出「开发环境一家就吃了 20G」。
+        self._disk_group_label = tk.Label(
+            top, bg='#f6f7f9', fg='#3a4250',
+            text='', font=('Microsoft YaHei UI', 9), anchor='w',
+            padx=16, pady=0, justify='left', wraplength=820,
+        )
+        self._disk_group_label.pack(fill='x', pady=(0, 6))
+
         # ---------- 列表 ----------
         frame = tk.Frame(top, bg='white')
         frame.pack(padx=14, pady=(10, 0), fill='both', expand=True)
@@ -164,6 +173,12 @@ class DiskMixin:
         self._disk_status.pack(side='left')
 
         tk.Button(
+            footer, text='复制台账', command=self._disk_copy_ledger,
+            font=('Microsoft YaHei UI', 9), relief='flat',
+            bg='#eef0f3', fg=TEXT_DARK, activebackground='#e2e5ea',
+            padx=12, pady=4, cursor='hand2',
+        ).pack(side='right', padx=(8, 0))
+        tk.Button(
             footer, text='重新扫描', command=self._disk_restart,
             font=('Microsoft YaHei UI', 9), relief='flat',
             bg='#eef0f3', fg=TEXT_DARK, activebackground='#e2e5ea',
@@ -213,6 +228,11 @@ class DiskMixin:
         self._disk_seen = set()
         self._disk_path_label.config(text='选中一行查看依据')
         self._disk_evidence_label.config(text='')
+        self._disk_result = None
+        try:
+            self._disk_group_label.config(text='')
+        except Exception:
+            pass
 
         # 剩余空间先读一次，扫描还没开始用户就能看到数字
         usage = disk_audit.disk_usage()
@@ -323,6 +343,11 @@ class DiskMixin:
                 self._disk_free_label.config(
                     text=f'剩余 {disk_audit.format_size(result["free"])}'
                          f' / {disk_audit.format_size(result["total"])}')
+            self._disk_result = result
+            group_text = disk_audit.group_line(result)
+            self._disk_group_label.config(
+                text='按归属：' + group_text if group_text
+                else '按归属：这次没有量到任何一类')
         except Exception:
             logger.exception('C 盘体检收尾统计失败')
 
@@ -348,6 +373,9 @@ class DiskMixin:
             return
         self._disk_path_label.config(text=item['path'])
         lines = list(item.get('evidence') or [])
+        group = disk_audit.GROUP_TEXT.get(item.get('group'))
+        if group:
+            lines.insert(0, f'归属：{group}')
         action = disk_audit.ACTION_TEXT.get(item.get('action'))
         if action:
             lines.append(f'下一步：{action}')
@@ -378,6 +406,22 @@ class DiskMixin:
                 self.root.clipboard_append(path)
             except Exception:
                 pass
+
+    def _disk_copy_ledger(self):
+        """把台账复制到剪贴板——下次复检靠它对比，别让用户重复交代。"""
+        result = getattr(self, '_disk_result', None)
+        if not result:
+            self._disk_status.config(text='还没扫完，等结果出来再复制')
+            return
+        try:
+            line = disk_audit.ledger_line(result)
+            self.root.clipboard_clear()
+            self.root.clipboard_append(line)
+            self._disk_status.config(
+                text='台账已复制 → 粘进备忘录，下次贴回来就能看出谁在反弹')
+        except Exception:
+            logger.exception('复制台账失败')
+            self._disk_status.config(text='复制失败，可以改用命令行跑一遍')
 
     def _disk_close(self):
         self._disk_queue = None

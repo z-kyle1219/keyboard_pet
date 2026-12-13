@@ -350,6 +350,125 @@ def test_hardlink_dirs_are_excluded():
         assert name in disk_audit.SYSTEM_SKIP_DIRS
 
 
+# ---------------------------------------------------------------- 归属维度
+def test_group_map_covers_all_known_rules():
+    """每条已知位置规则都必须归类。
+
+    改 label 却忘了同步映射时，这一条会先红——否则那条规则会静默掉进
+    「未分类」，用户看到的归属汇总就少了一块。
+    """
+    missing = [rule['label'] for rule in disk_audit.KNOWN_RULES
+               if rule['label'] not in disk_audit._GROUP_BY_LABEL]
+    assert missing == [], f'这些规则没有归属：{missing}'
+
+
+def test_group_values_are_known():
+    for label, group in disk_audit._GROUP_BY_LABEL.items():
+        assert group in disk_audit.GROUP_TEXT, f'{label} → {group} 不在词表里'
+
+
+def test_group_of_falls_back_by_source():
+    """推不出来就是未分类，不猜。"""
+    assert disk_audit._group_of({'source': 'pattern'}) == 'develop'
+    assert disk_audit._group_of({'source': 'rootfile'}) == 'system'
+    assert disk_audit._group_of({'source': 'bigfile'}) == 'unknown'
+    assert disk_audit._group_of({'source': 'known', 'name': '未知玩意'}) \
+        == 'unknown'
+    # 显式写的优先
+    assert disk_audit._group_of({'source': 'known', 'group': 'chat'}) == 'chat'
+
+
+def test_group_of_known_rule_uses_label():
+    assert disk_audit._group_of(
+        {'source': 'known', 'name': '微信 / QQ 聊天文件'}) == 'chat'
+    assert disk_audit._group_of(
+        {'source': 'known', 'name': 'uv 包缓存'}) == 'develop'
+
+
+def test_audit_result_carries_group_bytes(monkeypatch):
+    """audit 要返回按归属的汇总，且合计与按等级一致（同一批条目）。"""
+    monkeypatch.setattr(disk_audit, 'scan_known',
+                        lambda *a, **k: ([{
+                            'path': 'X:/a', 'name': 'uv 包缓存',
+                            'size': 1000, 'level': 'B',
+                            'what': 'w', 'advice': 'a', 'evidence': [],
+                            'orphan': False, 'source': 'known'}], []))
+    monkeypatch.setattr(disk_audit, 'scan_system_dirs',
+                        lambda *a, **k: [
+                            {'path': 'X:/w', 'name': 'Windows 本体',
+                             'size': 500, 'level': 'E', 'group': 'system',
+                             'what': 'w', 'advice': 'a', 'evidence': [],
+                             'orphan': False, 'source': 'system'}])
+    monkeypatch.setattr(disk_audit, 'scan_root_big', lambda *a, **k: [])
+    monkeypatch.setattr(disk_audit, 'scan_tree', lambda *a, **k: [])
+
+    result = disk_audit.audit(root='X:/')
+    assert result['group_bytes']['develop'] == 1000
+    assert result['group_bytes']['system'] == 500
+    assert sum(result['group_bytes'].values()) == \
+        sum(result['level_bytes'].values())
+
+
+def test_group_line_lists_only_nonzero():
+    result = {'group_bytes': {'system': 2048, 'develop': 0,
+                              'cache': 1024}}
+    line = disk_audit.group_line(result)
+    assert '系统本体' in line and '缓存与临时文件' in line
+    assert '开发环境' not in line
+
+
+def test_group_line_empty():
+    assert disk_audit.group_line({}) == ''
+    assert disk_audit.group_line({'group_bytes': {'system': 0}}) == ''
+
+
+# ---------------------------------------------------------------- 台账
+def _ledger_result():
+    return {
+        'total': 300 * 1024 ** 3,
+        'free': 55 * 1024 ** 3,
+        'health': {'pct': 0.18, 'label': '关注'},
+        'level_bytes': {'A': 1024 ** 3, 'B': 20 * 1024 ** 3,
+                        'C': 0, 'D': 28 * 1024 ** 3, 'E': 35 * 1024 ** 3},
+        'group_bytes': {'system': 35 * 1024 ** 3,
+                        'develop': 20 * 1024 ** 3},
+        'items': [
+            {'name': 'uv 包缓存', 'size': 20 * 1024 ** 3},
+            {'name': '虚拟内存页面文件（pagefile.sys）', 'size': 19 * 1024 ** 3},
+        ],
+    }
+
+
+def test_ledger_line_has_fixed_fields():
+    """台账格式固定：日期 | 容量 | 已解释 | 归属 | 前三 | 动作。"""
+    import datetime
+    line = disk_audit.ledger_line(
+        _ledger_result(), today=datetime.date(2026, 12, 13))
+    assert line.startswith('2026-12-13 |')
+    assert 'C盘' in line and '剩' in line and '关注' in line
+    assert '已解释' in line
+    assert '系统本体' in line and '开发环境' in line
+    assert '前三' in line and 'uv 包缓存' in line
+    assert '动作 未记录' in line
+
+
+def test_ledger_line_records_actions():
+    line = disk_audit.ledger_line(_ledger_result(), actions='清了 uv 缓存')
+    assert '动作 清了 uv 缓存' in line
+
+
+def test_ledger_line_truncates_long_names():
+    """台账要一行装得下，长名字必须截断。"""
+    line = disk_audit.ledger_line(_ledger_result())
+    assert '虚拟内存页面文件（pagefile.sys）' not in line
+    assert '…' in line
+
+
+def test_ledger_line_without_numbers():
+    assert disk_audit.ledger_line({}) == ''
+    assert disk_audit.ledger_line(None) == ''
+
+
 # ---------------------------------------------------------------- 汇总
 def test_summary_line_mentions_levels_and_free():
     result = {
