@@ -1048,3 +1048,174 @@ def test_audit_returns_items_in_action_order(monkeypatch):
 
     result = disk_audit.audit()
     assert [i['level'] for i in result['items']] == ['A', 'B', 'D', 'E']
+
+
+# ---------------------------------------------------------------- 同类合并
+# 一次实扫里 21 条 B 级有 20 条是 node_modules，多数几十 KB——它们占满
+# 列表却几乎没有可回收空间，把真正的大户挤到屏幕外。
+def _node(path, size, level='B', name='node_modules（JS 依赖）',
+          source='pattern'):
+    item = {'path': path, 'name': name, 'size': size, 'level': level,
+            'what': 'JS 依赖目录', 'advice': '删了重装即可',
+            'evidence': [f'目录名匹配 node_modules'], 'source': source,
+            'action': 'clean', 'group': 'develop'}
+    return item
+
+
+def test_merge_folds_repeated_rule_into_one_row():
+    items = [_node('C:/a/node_modules', 300),
+             _node('C:/b/node_modules', 100),
+             _node('C:/c/node_modules', 50)]
+    merged, dropped = disk_audit.merge_similar(items)
+    assert len(merged) == 1
+    assert merged[0]['size'] == 450
+    assert '× 3' in merged[0]['name']
+    assert merged[0]['merged_count'] == 3
+    # 最大的一处留作代表路径，其余进 dropped
+    assert merged[0]['path'] == 'C:/a/node_modules'
+    assert set(dropped) == {'C:/b/node_modules', 'C:/c/node_modules'}
+
+
+def test_merge_keeps_total_bytes_unchanged():
+    """合并只改展示：求和结果必须一分不差，否则「能清多少」就是假的。"""
+    items = [_node('C:/a/node_modules', 300),
+             _node('C:/b/node_modules', 100),
+             _node('C:/c/node_modules', 50)]
+    before = sum(i['size'] for i in items)
+    merged, _ = disk_audit.merge_similar(items)
+    assert sum(i['size'] for i in merged) == before
+
+
+def test_merge_leaves_small_groups_alone():
+    """两条并列还看得过来，别为了整齐把它们并掉。"""
+    items = [_node('C:/a/node_modules', 10), _node('C:/b/node_modules', 20)]
+    merged, dropped = disk_audit.merge_similar(items)
+    assert len(merged) == 2
+    assert dropped == []
+
+
+def test_merge_never_touches_level_a():
+    """A 级每条都要用户逐个动手，并成一行就没法一条条点了。"""
+    items = [_node(f'C:/{c}/cache', 10, level='A', name='浏览器缓存')
+             for c in 'abcd']
+    merged, dropped = disk_audit.merge_similar(items)
+    assert len(merged) == 4
+    assert dropped == []
+
+
+def test_merge_never_folds_known_items():
+    """L1 点名条目天生唯一，同一标签出现两次说明两条路径都被算了。"""
+    items = [_node('C:/a/gpu', 10, source='known'),
+             _node('C:/b/gpu', 10, source='known'),
+             _node('C:/c/gpu', 10, source='known')]
+    merged, _ = disk_audit.merge_similar(items)
+    assert len(merged) == 3
+
+
+def test_merge_skips_unmeasured_items():
+    """体积没量到（None）的不能参加求和，否则合并出一行假数字。"""
+    items = [_node('C:/a/node_modules', 10),
+             _node('C:/b/node_modules', None),
+             _node('C:/c/node_modules', 20)]
+    merged, dropped = disk_audit.merge_similar(items)
+    assert len(merged) == 3
+    assert dropped == []
+
+
+def test_merge_evidence_reports_count_and_total():
+    items = [_node(f'C:/p{i}/node_modules', 100) for i in range(6)]
+    merged, _ = disk_audit.merge_similar(items)
+    text = '\n'.join(merged[0]['evidence'])
+    assert '同类共 6 处' in text
+    assert '600 B' in text            # 合计
+    assert '另有 1 处' in text         # 超过展示上限的部分
+
+
+def test_merge_advice_warns_it_is_not_one_directory():
+    """用户可能以为这一行就是一个目录，点删除会失望。"""
+    items = [_node(f'C:/p{i}/node_modules', 100) for i in range(4)]
+    merged, _ = disk_audit.merge_similar(items)
+    assert '不是一整个目录' in merged[0]['advice']
+
+
+def test_merge_does_not_merge_across_levels():
+    """同名不同级不能并：level 决定敢不敢动，并错就是把 B 说成 C。"""
+    items = [_node('C:/a/node_modules', 10, level='B'),
+             _node('C:/b/node_modules', 20, level='B'),
+             _node('C:/d/node_modules', 40, level='B'),
+             _node('C:/c/node_modules', 30, level='C')]
+    merged, _ = disk_audit.merge_similar(items)
+    # B 的三条并成一行，C 的那条自己一行
+    assert len(merged) == 2
+    assert [i['level'] for i in disk_audit.sort_items(merged)] == ['B', 'C']
+    assert merged[1]['level'] == 'C'
+    assert merged[1]['size'] == 30
+
+
+def test_audit_folds_and_keeps_level_bytes_intact(monkeypatch):
+    """audit 里合并后，by_level 必须和合并前一致——总量守恒。"""
+    def many(*_a, **_k):
+        return [_node(f'X:/p{i}/node_modules', 100 * 1024 ** 2)
+                for i in range(5)]
+
+    monkeypatch.setattr(disk_audit, 'scan_system_dirs', lambda *a, **k: [])
+    monkeypatch.setattr(disk_audit, 'scan_known', lambda *a, **k: (many(), []))
+    monkeypatch.setattr(disk_audit, 'scan_root_big', lambda *a, **k: [])
+    monkeypatch.setattr(disk_audit, 'scan_tree', lambda *a, **k: [])
+    monkeypatch.setattr(disk_audit, 'disk_usage', lambda *a, **k: None)
+    # scan_known 的返回会被当成 L1，source 不是 known 才可能被合并
+    for item in many():
+        item['source'] = 'pattern'
+    monkeypatch.setattr(disk_audit, 'scan_known',
+                        lambda *a, **k: (many(), []))
+    monkeypatch.setattr(disk_audit, 'scan_top_regions', lambda *a, **k: [])
+
+    result = disk_audit.audit()
+    assert len(result['items']) == 1
+    assert result['level_bytes']['B'] == 500 * 1024 ** 2
+
+
+def test_audit_hands_folded_paths_to_the_drive_map(monkeypatch):
+    """被并掉的路径必须传给盘面盘点，否则同一块空间被量两次。"""
+    seen = {}
+
+    def capture(deadline=None, root='C:/', items=None, extra_skip=None):
+        seen['skip'] = set(extra_skip or ())
+        return []
+
+    def many(*_a, **_k):
+        return [_node(f'X:/p{i}/node_modules', 1024) for i in range(4)]
+
+    monkeypatch.setattr(disk_audit, 'scan_system_dirs', lambda *a, **k: [])
+    monkeypatch.setattr(disk_audit, 'scan_known',
+                        lambda *a, **k: (many(), []))
+    monkeypatch.setattr(disk_audit, 'scan_root_big', lambda *a, **k: [])
+    monkeypatch.setattr(disk_audit, 'scan_tree', lambda *a, **k: [])
+    monkeypatch.setattr(disk_audit, 'disk_usage', lambda *a, **k: None)
+    monkeypatch.setattr(disk_audit, 'scan_top_regions', capture)
+
+    disk_audit.audit()
+    assert seen['skip'] == {'X:/p1/node_modules', 'X:/p2/node_modules',
+                            'X:/p3/node_modules'}
+
+
+def test_scan_top_regions_honours_extra_skip(tmp_path, monkeypatch):
+    """extra_skip 要进 skip_paths：量这个区域时整块跳过已单列的那份。
+
+    区域本身仍会被调一次 _walk_size（要量「除已单列以外还剩多少」），
+    所以这里验的是传下去的 skip 集合，不是有没有调用。
+    """
+    root = tmp_path / 'root'
+    (root / 'Users').mkdir(parents=True)
+    seen = set()
+
+    real_walk = disk_audit._walk_size
+
+    def spy(path, *a, **k):
+        seen.update(k.get('skip_paths') or ())
+        return real_walk(path, *a, **k)
+
+    monkeypatch.setattr(disk_audit, '_walk_size', spy)
+    disk_audit.scan_top_regions(None, str(root), [],
+                                extra_skip=[str(root / 'Users')])
+    assert disk_audit._norm_path(str(root / 'Users')) in seen

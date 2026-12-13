@@ -479,7 +479,13 @@ class DiskMixin:
         item = self._disk_selected_item()
         if item is None:
             return
-        self._disk_path_label.config(text=item['path'])
+        if item.get('merged_count'):
+            # 合并行代表十几处，直接摆一条路径会让人以为「打开的就是全部」
+            self._disk_path_label.config(
+                text=f'同类共 {item["merged_count"]} 处，'
+                     f'最大的一处在 {item["path"]}')
+        else:
+            self._disk_path_label.config(text=item['path'])
         lines = list(item.get('evidence') or [])
         group = disk_audit.GROUP_TEXT.get(item.get('group'))
         if group:

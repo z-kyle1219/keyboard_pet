@@ -474,6 +474,84 @@ def sort_items(items):
         -(x.get('size') or 0),
     ))
 
+
+# ------------------------------------------------------------
+# 同类合并：同一条规则命中太多次时，并成一行
+# ------------------------------------------------------------
+# node_modules / dist / build 这些规则是按目录名命中的，盘上项目一多就
+# 命中几十次。实测一次扫描里 21 条 B 级有 20 条是 node_modules，多数只有
+# 几十 KB——它们占满列表却几乎没有可回收空间，真正的大户被挤到屏幕外。
+MERGE_MIN_COUNT = 3           # 少于 3 条不并：两三条并列还看得过来
+MERGE_SHOW_PATHS = 5          # 合并行详情里最多列几条具体路径
+MERGE_CLUE_FROM_HEAD = True   # 线索只给最大的一处，并注明来源
+
+
+def merge_similar(items, min_count=MERGE_MIN_COUNT):
+    """把同一条规则命中太多次的条目并成一行。
+
+    只并 B/C 级，理由各不相同：
+    - A 级不并：A 级每条都要用户逐个动手，并起来就没法一条条点了；
+    - D/E 级不并：本来只有三五条，没有噪音问题；
+    - L1 点名条目（source='known'）不并：它们天生唯一，同一个标签出现
+      两次说明两个路径都被算进来了，那本身就该被看见。
+
+    合并只改展示、不改总量：合并行 size 是各条之和，by_level 与
+    group_bytes 的求和结果和合并前完全一致。
+
+    返回 (合并后的条目, 被并掉的路径)。那些路径必须交回调用方——盘面
+    盘点靠 items 判断「谁已单列」，路径一消失它就会把同一块空间再量
+    一遍，盘面合计立刻超过盘容量。
+    """
+    buckets = {}
+    kept = []
+    for it in items:
+        level = it.get('level')
+        if (level in JUDGE_LEVELS
+                and it.get('source') != 'known'
+                and it.get('size') is not None):
+            buckets.setdefault((it.get('name'), level), []).append(it)
+        else:
+            kept.append(it)
+
+    dropped = []
+    for (_name, _level), bucket in buckets.items():
+        if len(bucket) < min_count:
+            kept.extend(bucket)
+            continue
+        bucket.sort(key=lambda x: x['size'] or 0, reverse=True)
+        head = bucket[0]
+        total = sum(x['size'] or 0 for x in bucket)
+
+        lines = [f'同类共 {len(bucket)} 处，合计 {format_size(total)}']
+        for extra in bucket[:MERGE_SHOW_PATHS]:
+            lines.append(f'  {format_size(extra["size"])}  {extra["path"]}')
+        hidden = bucket[MERGE_SHOW_PATHS:]
+        if hidden:
+            lines.append(
+                f'  另有 {len(hidden)} 处，合计 '
+                f'{format_size(sum(x["size"] or 0 for x in hidden))}，'
+                '都是更小的同类')
+        if MERGE_CLUE_FROM_HEAD:
+            clues = _judge_clues(head['path'])
+            if clues:
+                lines.append('线索按最大的一处给：')
+                lines.extend(clues)
+
+        merged = dict(head)
+        merged.update({
+            'name': f'{head["name"]} × {len(bucket)}',
+            'size': total,
+            'advice': (f'这是同一类东西的 {len(bucket)} 处，不是一整个目录；'
+                       '要清就点开一处一处清'),
+            'evidence': lines,
+            'merged_count': len(bucket),
+            'merged_paths': [x['path'] for x in bucket],
+        })
+        kept.append(merged)
+        dropped.extend(x['path'] for x in bucket[1:])
+    return kept, dropped
+
+
 # ------------------------------------------------------------
 # 归属维度：等级回答「删了会怎样」，归属回答「这是哪一类开销」
 # ------------------------------------------------------------
@@ -1424,7 +1502,7 @@ def scan_tree(roots=None, deadline=None, progress=None,
 # ============================================================
 # 盘面盘点（覆盖率核算）
 # ============================================================
-def scan_top_regions(deadline=None, root='C:/', items=None):
+def scan_top_regions(deadline=None, root='C:/', items=None, extra_skip=None):
     """盘面清单：盘根每个直接子项都点一遍，报出体积和「量到什么程度」。
 
     存在的意义不是找大户（L1/L2 已经做了），是回答「你到底扫了整个盘吗」。
@@ -1447,6 +1525,10 @@ def scan_top_regions(deadline=None, root='C:/', items=None):
         if path:
             covered[_norm_path(path)] = it
     skip_full = set(covered)
+    # 被「同类合并」收进一行的路径已经不在 items 里，但它们确实单独量过；
+    # 不补进来，盘面盘点会把同一块空间再量一遍，合计就超过盘容量。
+    for path in (extra_skip or ()):
+        skip_full.add(_norm_path(path))
 
     regions = []
     try:
@@ -1620,6 +1702,10 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET,
     # 排序是报告的一部分，不是展示细节：用户读这张表的顺序决定了
     # 他先动什么。口径见 sort_items。
     items = sort_items(items)
+    # 同类合并放在求和之前：合并行 size 是各条之和，by_level 与
+    # group_bytes 不受影响，但列表不会再有 20 行 75KB 的 node_modules。
+    items, merged_away = merge_similar(items)
+    items = sort_items(items)
     usage = disk_usage(root)
     by_level = {'A': 0, 'B': 0, 'C': 0, 'D': 0, 'E': 0}
     by_group = {}
@@ -1632,7 +1718,8 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET,
     # 盘面盘点用独立预算：主预算已经花在明细上，覆盖率是另一件事，
     # 共用一份钱的结果是两件都做不完。放在最后，因为它要拿 items 判「谁已单列」。
     coverage = coverage_summary(
-        scan_top_regions(time.monotonic() + coverage_budget, root, items),
+        scan_top_regions(time.monotonic() + coverage_budget, root, items,
+                         extra_skip=merged_away),
         usage[1] if usage else None,
         sum(by_level.values()),
     )
