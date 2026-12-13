@@ -9,6 +9,8 @@
     滚轮 / 单击   选中条目
     双击          直接粘贴，面板关闭
     Del           删掉选中那条
+    右上角 ✕      只关面板，不粘贴（与 Esc 同义）
+    右上角清空     点两下才真清（第二下需在 3 秒内）
     Esc           只关面板，不粘贴
 
 为什么不再给「打开面板」配热键、也不做面板内的方向键导航：
@@ -66,8 +68,24 @@ THUMB_BG = '#1b2537'
 TRASH_W = 32
 # 表头右上角「清空」按钮的占位
 CLEAR_W = 58
+# 表头最右角的 ✕ 关闭按钮：空面板也得能关，所以它永远在
+CLOSE_W = 28
+# 「清空」与 ✕ 之间的间隙（点击判定各留 4px 容差，刚好不重叠）
+CLEAR_GAP = 8
 # 清空要点两下，第二下必须在这个秒数内，防手滑
 CLEAR_ARM_SECONDS = 3.0
+
+
+def _close_box():
+    """表头右上角 ✕ 的矩形（逻辑坐标：左/上/右/下）。固定贴最右。"""
+    x1 = CLIP_W - 18
+    return (x1 - CLOSE_W, 8, x1, 32)
+
+
+def _clear_box():
+    """「清空」按钮矩形：紧挨 ✕ 的左边。空面板上不画，但坐标恒定。"""
+    x1 = _close_box()[0] - CLEAR_GAP
+    return (x1 - CLEAR_W, 8, x1, 32)
 
 
 def _fit(draw, font, text, max_width):
@@ -504,6 +522,10 @@ class ClipboardMixin:
             logger.exception('剪贴板面板定位失败')
 
     def _clip_click(self, e):
+        # 右上角 ✕ = 关闭面板（只关不粘，与 Esc 同一语义）
+        if self._clip_hit_close(e.x, e.y):
+            self._close_clipboard()
+            return
         # 右上角「清空」
         if self._clip_hit_clear(e.x, e.y):
             self._clip_clear_all()
@@ -520,7 +542,9 @@ class ClipboardMixin:
         self._clip_paint()
 
     def _clip_double(self, e):
-        # 垃圾桶/清空按钮上的双击不算「取用」，否则点垃圾桶会顺手把内容粘出去
+        # 垃圾桶/清空/✕ 上的双击不算「取用」，否则点按钮会顺手把内容粘出去
+        if self._clip_hit_close(e.x, e.y):
+            return
         if self._clip_hit_clear(e.x, e.y):
             return
         if self._clip_hit_trash(e.x, e.y) is not None:
@@ -530,9 +554,19 @@ class ClipboardMixin:
             self._clip_sel = hit
             self._clip_use(hit)
 
+    def _clip_hit_close(self, x, y):
+        """是否点在表头右上角的 ✕ 上。"""
+        x0, _y0, x1, _y1 = _close_box()
+        return x0 - 4 <= x <= x1 + 4 and y <= HEADER_H
+
     def _clip_hit_clear(self, x, y):
-        """是否点在表头右上角「清空」按钮上。"""
-        return y <= HEADER_H and x >= CLIP_W - CLEAR_W - 10
+        """是否点在表头「清空」按钮上。
+
+        ✕ 比它更靠右，点击时先判 ✕；两者的 x 区间按 CLEAR_GAP 留够，
+        各留 4px 容差后刚好相接、不重叠。
+        """
+        x0, _y0, x1, _y1 = _clear_box()
+        return x0 - 4 <= x <= x1 + 4 and y <= HEADER_H
 
     def _clip_hit_trash(self, x, y):
         """是否点在某一行的垃圾桶上，是则返回该行下标。"""
@@ -614,21 +648,37 @@ class ClipboardMixin:
         stats = f'{total} 条'
         if stack is not None and total:
             stats += f' · {_human_size(stack.total_bytes)}'
-        right = (CLIP_W - 18) * SS
+        # ---- 右上角 ✕（永远在：空面板也得能关）----
+        cb = _close_box()
+        draw.rounded_rectangle([cb[0] * SS, cb[1] * SS, cb[2] * SS, cb[3] * SS],
+                               radius=7 * SS, fill=ROW_BG, outline=UI_BORDER,
+                               width=max(1, SS // 2))
+        # 叉用两条线画，不依赖字体里有没有 ✕ 这个字形
+        cx = (cb[0] + cb[2]) / 2 * SS
+        cy = (cb[1] + cb[3]) / 2 * SS
+        arm = 4.5 * SS
+        stroke = max(1, SS)
+        draw.line([cx - arm, cy - arm, cx + arm, cy + arm],
+                  fill=UI_MUTED, width=stroke)
+        draw.line([cx - arm, cy + arm, cx + arm, cy - arm],
+                  fill=UI_MUTED, width=stroke)
+        right = cb[0] * SS - 10 * SS
+
         # 有内容才给「清空」，空面板上放个按钮只会误点
         if total:
             armed = self._clip_clear_armed()
-            bx0 = (CLIP_W - 18 - CLEAR_W) * SS
-            draw.rounded_rectangle([bx0, 8 * SS, right, 32 * SS],
-                                   radius=7 * SS,
-                                   fill='#3a1d22' if armed else ROW_BG,
-                                   outline='#8c3a44' if armed else UI_BORDER,
-                                   width=max(1, SS // 2))
-            draw.text(((bx0 + right) / 2, 20 * SS),
+            kb = _clear_box()
+            draw.rounded_rectangle(
+                [kb[0] * SS, kb[1] * SS, kb[2] * SS, kb[3] * SS],
+                radius=7 * SS,
+                fill='#3a1d22' if armed else ROW_BG,
+                outline='#8c3a44' if armed else UI_BORDER,
+                width=max(1, SS // 2))
+            draw.text(((kb[0] + kb[2]) / 2 * SS, (kb[1] + kb[3]) / 2 * SS),
                       '确认清空' if armed else '清空',
                       font=self._clip_font(10, armed),
                       fill='#e2777f' if armed else UI_MUTED, anchor='mm')
-            right = bx0 - 12 * SS
+            right = kb[0] * SS - 12 * SS
         draw.text((right, 20 * SS), stats,
                   font=self._clip_font(11), fill=UI_MUTED, anchor='rm')
         draw.line([18 * SS, (HEADER_H - 1) * SS, w - 18 * SS, (HEADER_H - 1) * SS],
@@ -754,7 +804,9 @@ class ClipboardMixin:
 
     def _clip_draw_footer(self, draw, total):
         y = (LIST_TOP + VISIBLE_ROWS * ROW_H + 18) * SS
-        hint = '双击粘贴   Del 删除   右上角清空   Esc 关闭'
+        # 注意用 ASCII 之外的 '×'（U+00D7），不要用 '✕'（U+2715）：
+        # 中文字体里有前者、没有后者，后者会渲染成一个空方块。
+        hint = '双击粘贴   Del 删除   右上角清空   Esc/× 关闭'
         draw.text((CLIP_W * SS // 2, y - 10 * SS), hint,
                   font=self._clip_font(10), fill=UI_MUTED, anchor='mm')
         if total > VISIBLE_ROWS:
