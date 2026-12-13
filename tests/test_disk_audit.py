@@ -475,7 +475,7 @@ _NOW = 1_700_000_000
 
 def _cache(free, age=0, items=None):
     return {
-        'version': 1,
+        'version': 2,
         'scanned_at': _NOW - age,
         'items': [{'path': 'C:/x', 'name': 'X', 'size': 1, 'level': 'A'}]
                  if items is None else items,
@@ -576,6 +576,144 @@ def test_cache_time_text():
     assert disk_audit.cache_time_text({'scanned_at': _NOW})
     assert disk_audit.cache_time_text({}) == ''
     assert disk_audit.cache_time_text(None) == ''
+
+
+# ---------------------------------------------------------------- 盘面盘点
+def test_norm_path_unifies_separators(tmp_path):
+    """scandir 给正斜杠、环境变量给反斜杠，不统一就永远比不上。
+
+    这个 bug 的后果不是「少算一点」，是同一块空间被算两次，盘面合计
+    超过盘容量——报告一眼就假。
+    """
+    assert disk_audit._norm_path('C:/Windows') == \
+        disk_audit._norm_path(r'C:\Windows')
+    assert disk_audit._norm_path('C:/Program Files (x86)') == \
+        disk_audit._norm_path(r'C:\Program Files (x86)')
+
+
+def test_scan_top_regions_lists_every_root_child(tmp_path):
+    """盘根每个子项都要出现——包括空的。少一个用户就会问「那它呢」。"""
+    (tmp_path / 'Users').mkdir()
+    _touch(tmp_path / 'Users' / 'a.bin', 300)
+    (tmp_path / 'empty_dir').mkdir()
+    _touch(tmp_path / 'hiberfil.sys', 4096)
+
+    regions = disk_audit.scan_top_regions(root=str(tmp_path))
+    names = {r['name'] for r in regions}
+    assert names == {'Users', 'empty_dir', 'hiberfil.sys'}
+    assert all(r['state'] in ('measured', 'partial', 'denied')
+               for r in regions)
+
+
+def test_scan_top_regions_reuses_listed_items(tmp_path):
+    """已在明细里单列的路径不能再量一遍：重复计量会让盘面对不上。"""
+    _touch(tmp_path / 'Windows' / 'a.bin', 1024)
+    items = [{'path': str(tmp_path / 'Windows'), 'name': 'Windows 本体',
+              'size': 1024, 'level': 'E'}]
+
+    regions = disk_audit.scan_top_regions(root=str(tmp_path), items=items)
+    assert len(regions) == 1
+    assert regions[0]['state'] == 'item'
+    assert regions[0]['size'] == 1024
+
+
+def test_scan_top_regions_skips_paths_already_listed(tmp_path):
+    """量区域时要跳过已单列的子路径，剩下的才是「未细分」部分。"""
+    _touch(tmp_path / 'Users' / 'big' / 'a.bin', 1000)
+    _touch(tmp_path / 'Users' / 'rest' / 'b.bin', 300)
+    items = [{'path': str(tmp_path / 'Users' / 'big'), 'name': '大缓存',
+              'size': 1000, 'level': 'B'}]
+
+    regions = disk_audit.scan_top_regions(root=str(tmp_path), items=items)
+    users = next(r for r in regions if r['name'] == 'Users')
+    assert users['size'] == 300          # 只算没单列的那部分
+    assert users['state'] == 'measured'
+
+
+def test_scan_top_regions_marks_admin_only_dirs(tmp_path, monkeypatch):
+    """读不到的受保护目录要标出来，而且要说「需要管理员」，不是「空」。"""
+    protected = tmp_path / 'System Volume Information'
+    protected.mkdir()
+    monkeypatch.setattr(
+        disk_audit, '_walk_size',
+        lambda *a, **k: {'bytes': 0, 'denied': True, 'truncated': False,
+                         'cloud_bytes': 0})
+
+    regions = disk_audit.scan_top_regions(root=str(tmp_path))
+    svi = next(r for r in regions if r['name'] == 'System Volume Information')
+    assert svi['state'] == 'denied'
+    assert svi['needs_admin'] is True
+    assert svi['size'] is None           # 不是 0
+
+
+def test_coverage_summary_adds_up(tmp_path):
+    """账必须对得上：已单列 + 已归区域 + 还差 = 已用。"""
+    regions = [
+        {'name': 'Windows', 'path': 'C:/Windows', 'size': 10, 'state': 'item',
+         'needs_admin': False},
+        {'name': 'Users', 'path': 'C:/Users', 'size': 30, 'state': 'measured',
+         'needs_admin': False},
+        {'name': 'SVI', 'path': 'C:/SVI', 'size': None, 'state': 'denied',
+         'needs_admin': True},
+    ]
+    cov = disk_audit.coverage_summary(regions, used=100, explained=60)
+    assert cov['in_regions'] == 30
+    assert cov['located'] == 90
+    assert cov['residual'] == 10         # 100 - 60 - 30
+    assert cov['pct_located'] == 0.9
+    assert cov['pct_explained'] == 0.6
+    assert len(cov['denied']) == 1
+
+
+def test_coverage_summary_survives_zero_used():
+    """拿不到容量时不能除零，也不能报出假百分比。"""
+    cov = disk_audit.coverage_summary([], used=None, explained=0)
+    assert cov['pct_located'] == 0.0
+    assert cov['residual'] == 0
+
+
+def test_coverage_line_separates_unmeasured_from_unreadable():
+    """「没量完」和「需要管理员」是两件事，混成一句会误导。
+
+    前者等一会儿就好，后者必须提权——用户该做的事完全不同。
+    """
+    result = {'coverage': {
+        'used': 100 * 1024 ** 3,
+        'explained': 60 * 1024 ** 3,
+        'in_regions': 20 * 1024 ** 3,
+        'located': 80 * 1024 ** 3,
+        'residual': 20 * 1024 ** 3,
+        'pct_located': 0.8,
+        'pct_explained': 0.6,
+        'denied': [{'name': 'SVI'}],
+        'partial': [{'name': 'Users'}],
+        'regions': [],
+    }}
+    line = disk_audit.coverage_line(result)
+    assert '80%' in line
+    assert '1 个区域没量完' in line
+    assert '1 个需要管理员' in line
+
+
+def test_coverage_gaps_explains_why_not_measured():
+    """缺口必须给原因，否则「还差 50G」只是个吓人的数字。"""
+    result = {
+        'coverage': {
+            'regions': [
+                {'name': 'System Volume Information', 'state': 'denied',
+                 'needs_admin': True, 'size': None},
+                {'name': 'Users', 'state': 'partial', 'needs_admin': False,
+                 'size': 30 * 1024 ** 3},
+            ],
+            'residual': 20 * 1024 ** 3,
+        },
+        'items': [{'name': 'uv 包缓存', 'truncated': True}],
+    }
+    gaps = '\n'.join(disk_audit.coverage_gaps(result))
+    assert 'System Volume Information' in gaps
+    assert 'vssadmin' in gaps            # 告诉用户自己能怎么查
+    assert 'Users' in gaps
+    assert 'uv 包缓存' in gaps           # 明细里被截断的项也要认领缺口
 
 
 # ---------------------------------------------------------------- 汇总

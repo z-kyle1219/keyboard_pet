@@ -35,6 +35,14 @@ DEPTH_LIMIT = 5                    # 模式扫描最大深度
 SYSTEM_ITEM_BUDGET = 6.0           # 系统目录单项上限：实测 <1s，留足余量给慢机器
 BIG_FILE_THRESHOLD = 500 * 1024 * 1024   # 大文件门槛（500MB）
 BIG_FILE_LIMIT = 30                # 大文件最多列几项
+# 盘面盘点（覆盖率核算）：只量「还没被任何规则点到」的顶层区域。
+# 独立于主预算——主预算已经花在明细上，覆盖率是另一件事，混在一起会让
+# 两者都完成不了。
+# 40 秒看着大，其实只对用户目录生效：实测跳过已单列的 uv 之后，
+# 整棵 Users 走完 37.7 秒 / 86.0 GB。给不够就会留下「没量完」的悬案，
+# 而覆盖率的全部意义就是不留悬案。
+COVERAGE_BUDGET = 45.0             # 盘面盘点总预算（秒）
+COVERAGE_ITEM_BUDGET = 40.0        # 单个顶层区域上限
 
 # ---------- 结果缓存 ----------
 # 缓存的问题从来不是「旧」，是「旧而你不知道」。
@@ -118,6 +126,20 @@ def human_age(seconds):
 
 def _expired(deadline):
     return deadline is not None and time.monotonic() > deadline
+
+
+def _norm_path(path):
+    """路径比较前的规范化。
+
+    `os.scandir('C:/')` 返回 `C:/Windows`（正斜杠），而环境变量和
+    SHGetKnownFolderPath 给的是 `C:\\Windows`（反斜杠）。直接比字符串永远
+    不等——后果是系统目录既被重复计量、又被重复加进合计，盘面加起来
+    超过盘容量。normcase 在 Windows 上同时做分隔符统一和转小写。
+    """
+    try:
+        return os.path.normcase(os.path.normpath(path))
+    except (TypeError, ValueError):
+        return (path or '').lower()
 
 
 def _is_reparse_stat(st):
@@ -521,6 +543,23 @@ SYSTEM_SKIP_DIRS = frozenset({
     'softwaredistribution', 'temp', 'prefetch',
 })
 
+# 盘根下「普通权限一定读不到」的目录。这不是故障，是权限边界，所以说法
+# 必须和「没量完」分开：一个叫「需要管理员」，一个叫「没量完」。
+# 系统还原点就藏在 System Volume Information 里——它不是文件，遍历也
+# 数不出来，只能靠 vssadmin 问系统自己。
+ADMIN_ONLY_DIRS = frozenset({
+    'system volume information',
+    'recovery',
+})
+
+# 盘面区域的状态。用户看的就是这四个词，别改着玩。
+REGION_STATE_TEXT = {
+    'item': '已单列',
+    'measured': '已量完',
+    'partial': '没量完',
+    'denied': '需要管理员',
+}
+
 SYSTEM_DIRS = [
     {
         'label': 'Windows 本体（C:\\Windows）',
@@ -712,23 +751,27 @@ EXT_RULES = {
 # ============================================================
 # 体积计算
 # ============================================================
-def _walk_size(path, deadline=None, min_age_days=0, skip_names=None):
+def _walk_size(path, deadline=None, min_age_days=0, skip_names=None,
+               skip_paths=None):
     """递归统计目录体积，同时记下「有没有读不到」和「多少在云端」。
 
-    四件事必须做对：
+    五件事必须做对：
     - 遇到联接/符号链接就跳过，否则 Docker 目录会让计数翻几倍；
     - 没权限、超时都不是 0，是「没量到」——两者混掉会让大户静默消失；
       还要分开记：一个是权限问题，一个是时间不够，说法完全不同；
     - 网盘仅在线文件不算本地占用，但要说出来，不能当成不存在；
     - skip_names 里的目录名整层跳过（小写比较）。给系统目录用：WinSxS、
       Installer 这些里面全是硬链接——同一个文件挂多个名字，沿用目录求和
-      会把体积算成好几倍（实测 C:\\Windows 44.8G → 10.0G，且快了 150 倍）。
+      会把体积算成好几倍（实测 C:\\Windows 44.8G → 10.0G，且快了 150 倍）；
+    - skip_paths 里的完整路径整棵跳过。盘面盘点用它避开「已经单独列过的
+      条目」，否则同一份体积会被算两次，盘面加起来就超过盘容量了。
     """
     total = 0
     cloud = 0
     denied = False
     truncated = False
     skip = {n.lower() for n in (skip_names or ())}
+    skip_full = skip_paths or ()
     cutoff = (time.time() - min_age_days * 86400) if min_age_days else None
     stack = [path]
     while stack:
@@ -754,6 +797,8 @@ def _walk_size(path, deadline=None, min_age_days=0, skip_names=None):
                 if _is_reparse_stat(st):
                     continue
                 if _is_dir_stat(st):
+                    if skip_full and _norm_path(entry.path) in skip_full:
+                        continue
                     if entry.name.lower() not in skip:
                         stack.append(entry.path)
                     continue
@@ -772,7 +817,8 @@ def dir_size(path, deadline=None, min_age_days=0, skip_names=None):
                       skip_names)['bytes']
 
 
-def path_size_ex(path, deadline=None, min_age_days=0, skip_names=None):
+def path_size_ex(path, deadline=None, min_age_days=0, skip_names=None,
+                 skip_paths=None):
     """文件/目录的体积，外加「读不到」「没量完」「云占位」三个信号。
 
     L1 用它：读不到或者没量完都要报出来，不能让一条大户从列表里消失。
@@ -790,7 +836,8 @@ def path_size_ex(path, deadline=None, min_age_days=0, skip_names=None):
                         'cloud_bytes': st.st_size}
             return {'bytes': st.st_size, 'denied': False, 'truncated': False,
                     'cloud_bytes': 0}
-        return _walk_size(path, deadline, min_age_days, skip_names)
+        return _walk_size(path, deadline, min_age_days, skip_names,
+                          skip_paths)
     except OSError:
         return {'bytes': 0, 'denied': True, 'truncated': False,
                 'cloud_bytes': 0}
@@ -1165,6 +1212,135 @@ def scan_tree(roots=None, deadline=None, progress=None,
 
 
 # ============================================================
+# 盘面盘点（覆盖率核算）
+# ============================================================
+def scan_top_regions(deadline=None, root='C:/', items=None):
+    """盘面清单：盘根每个直接子项都点一遍，报出体积和「量到什么程度」。
+
+    存在的意义不是找大户（L1/L2 已经做了），是回答「你到底扫了整个盘吗」。
+    每个顶层区域必须落到一个明确状态：
+
+        item     已在明细里单列过，体积直接复用，不重复计
+        measured 独立量完了，这个数可信
+        partial  超时没量完，这个数只是下限
+        denied   读不到，而且普通权限再试也没用（需要管理员）
+
+    四种状态都摆出来，用户才能自己判断「那些没解释的空间在哪」。
+    少摆任何一种，报告就退化成「我解释了几个大户」，而不是「我扫了整个盘」。
+
+    量的时候跳过 items 里已有的完整路径：那些体积已经算在明细里了，
+    再算一遍会让盘面加起来超过盘容量，一眼就假。
+    """
+    covered = {}
+    for it in (items or []):
+        path = it.get('path')
+        if path:
+            covered[_norm_path(path)] = it
+    skip_full = set(covered)
+
+    regions = []
+    try:
+        entries = sorted(os.scandir(root), key=lambda e: e.name.lower())
+    except OSError:
+        return regions
+
+    for entry in entries:
+        if _expired(deadline):
+            break
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if _is_reparse_stat(st):
+            continue
+
+        listed = covered.get(_norm_path(entry.path))
+        if listed is not None:
+            regions.append({
+                'name': listed.get('name') or entry.name,
+                'path': entry.path,
+                'size': listed.get('size'),
+                'state': 'item',
+                'needs_admin': False,
+                'level': listed.get('level'),
+            })
+            continue
+
+        if not _is_dir_stat(st):
+            if st.st_size <= 0:
+                continue
+            regions.append({
+                'name': entry.name,
+                'path': entry.path,
+                'size': st.st_size,
+                'state': 'measured',
+                'needs_admin': False,
+                'level': None,
+            })
+            continue
+
+        item_deadline = None
+        if deadline is not None:
+            item_deadline = min(deadline,
+                                time.monotonic() + COVERAGE_ITEM_BUDGET)
+        info = _walk_size(entry.path, item_deadline, skip_paths=skip_full)
+
+        needs_admin = entry.name.lower() in ADMIN_ONLY_DIRS
+        if info['truncated']:
+            state = 'partial'
+        elif info['denied'] and info['bytes'] <= 0:
+            state = 'denied'
+        else:
+            state = 'measured'
+        # 「需要管理员」和「量完了但里面有读不到的」不是一回事：前者一个
+        # 字节都没拿到，后者拿到了大部分。混成一句会把能用的数一起否掉。
+        regions.append({
+            'name': entry.name,
+            'path': entry.path,
+            'size': info['bytes'] if state != 'denied' else None,
+            'state': state,
+            'needs_admin': needs_admin,
+            'level': None,
+        })
+    return regions
+
+
+def coverage_summary(regions, used, explained):
+    """把「已用 / 已单列 / 已归区域 / 账上还差」算成一本能对上的账。
+
+    两个数字必须分开说，否则要么自夸要么自贬：
+
+        定位率 = (已单列 + 已归区域) / 已用
+            回答「你扫了整个盘吗」——区域名本身就是答案，
+            哪怕没细分到具体条目，也知道它属于谁
+
+        明细率 = 已单列 / 已用
+            回答「你解释清楚了多少」——这个才是「还有多少说不清」
+
+    账上还差的那部分（residual）就是没量到的：读不到的受保护目录，
+    加上文件系统元数据这类本来就不算进「文件体积」的东西。
+    """
+    used = used or 0
+    explained = explained or 0
+    in_regions = sum((r['size'] or 0) for r in regions
+                     if r['state'] in ('measured', 'partial'))
+    located = explained + in_regions
+    residual = used - located
+    return {
+        'used': used,
+        'explained': explained,
+        'in_regions': in_regions,
+        'located': located,
+        'residual': residual,
+        'regions': regions,
+        'denied': [r for r in regions if r['state'] == 'denied'],
+        'partial': [r for r in regions if r['state'] == 'partial'],
+        'pct_located': (located / used) if used else 0.0,
+        'pct_explained': (explained / used) if used else 0.0,
+    }
+
+
+# ============================================================
 # 汇总
 # ============================================================
 def disk_usage(root='C:/'):
@@ -1196,8 +1372,9 @@ def disk_health(total, free):
     return {'pct': pct, 'label': '危险'}
 
 
-def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET):
-    """跑一次完整体检（已知位置 → 模式 → 大文件），返回汇总。
+def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET,
+          coverage_budget=COVERAGE_BUDGET):
+    """跑一次完整体检（已知位置 → 模式 → 大文件 → 盘面盘点），返回汇总。
 
     progress(item) 每发现一项就回调一次，界面据此渐进渲染，
     不用等全部扫完才显示东西。
@@ -1239,6 +1416,14 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET):
         by_level[it['level']] = (by_level.get(it['level'], 0)
                                  + size)
         by_group[it['group']] = by_group.get(it['group'], 0) + size
+
+    # 盘面盘点用独立预算：主预算已经花在明细上，覆盖率是另一件事，
+    # 共用一份钱的结果是两件都做不完。放在最后，因为它要拿 items 判「谁已单列」。
+    coverage = coverage_summary(
+        scan_top_regions(time.monotonic() + coverage_budget, root, items),
+        usage[1] if usage else None,
+        sum(by_level.values()),
+    )
     return {
         'root': root,
         'total': usage[0] if usage else None,
@@ -1249,6 +1434,7 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET):
         'off_drive': off_drive,
         'level_bytes': by_level,
         'group_bytes': by_group,
+        'coverage': coverage,
         'truncated': _expired(deadline),
     }
 
@@ -1297,6 +1483,121 @@ def group_line(result):
         return ''
     return ' · '.join(f'{GROUP_TEXT.get(k, k)} {format_size(v)}'
                       for v, k in ranked)
+
+
+def coverage_line(result):
+    """覆盖率一句话：回答「你扫了整个盘吗」。
+
+    分三层说，因为这三层对用户的意义完全不同：
+      已说清到条目  —— 知道它是什么、在哪、多大
+      已归到区域    —— 知道它属于谁，但没细分
+      读不到        —— 不是没扫，是权限不允许
+
+    把后两层算进「未解释」会让工具显得无能，踢出去又会让报告撒谎。
+    折中办法是分开说：定位率（前三层之和）和明细率（第一层）。
+    """
+    cov = (result or {}).get('coverage') or {}
+    used = cov.get('used') or 0
+    if not used:
+        return ''
+    explained = cov.get('explained') or 0
+    located = cov.get('located') or 0
+    pct = cov.get('pct_located') or 0
+
+    parts = [f'全盘已定位 {pct * 100:.0f}%'
+             f'（{format_size(located)} / {format_size(used)}）']
+    if cov.get('in_regions'):
+        parts.append(f'其中 {format_size(explained)} 说清到条目，'
+                     f'{format_size(cov["in_regions"])} 归到区域未细分')
+    else:
+        parts.append(f'{format_size(explained)} 说清到条目')
+
+    residual = max(cov.get('residual') or 0, 0)
+    if residual >= 1024 ** 3:
+        # 「没量完」和「读不到」要说成两件事：一个是时间不够，一个是权限
+        # 不够。混成一句，用户会以为全都是权限问题，去提权也没用。
+        why = []
+        cut = len(cov.get('partial') or [])
+        if cut:
+            why.append(f'{cut} 个区域没量完')
+        need = len(cov.get('denied') or [])
+        if need:
+            why.append(f'{need} 个需要管理员')
+        tail = f'（{"、".join(why)}）' if why else ''
+        parts.append(f'还差 {format_size(residual)} 没量到{tail}')
+    return ' · '.join(parts)
+
+
+def coverage_gaps(result):
+    """缺口说明：那笔「没量到」的钱花到哪去了。
+
+    这是整个覆盖率功能最该给用户看的一段。不是「我解释了 79%」，
+    而是「剩下 21% 分别是这几种情况，其中哪些你能自己解决」。
+    """
+    cov = (result or {}).get('coverage') or {}
+    regions = list(cov.get('regions') or [])
+    lines = []
+
+    for r in regions:
+        if r['state'] != 'denied':
+            continue
+        if r['needs_admin']:
+            lines.append(f'{r["name"]}：需要管理员权限才能读。'
+                         '系统还原点就藏在里面——它不是文件，'
+                         '遍历也数不出来，只能用 vssadmin 问系统自己')
+        else:
+            lines.append(f'{r["name"]}：普通权限读不到')
+
+    for r in regions:
+        if r['state'] != 'partial':
+            continue
+        lines.append(f'{r["name"]}：没量完，'
+                     f'{format_size(r["size"])} 只是下限，实际更大')
+
+    # 明细里被预算截断的大项也会钻进 residual：它们出现在列表里、状态是
+    # 「没量完」，但缺口没人认领。不说出来，用户就会以为那几十 G 凭空消失。
+    cut = [it for it in ((result or {}).get('items') or [])
+           if isinstance(it, dict) and it.get('truncated')]
+    if cut:
+        names = '、'.join((it.get('name') or '?') for it in cut[:3])
+        more = f' 等 {len(cut)} 项' if len(cut) > 3 else ''
+        lines.append(f'明细里的 {names}{more}没量完，实际比报的更大')
+
+    residual = max(cov.get('residual') or 0, 0)
+    if residual >= 1024 ** 3:
+        owed = list(cov.get('denied') or []) + list(cov.get('partial') or [])
+        if cut or owed:
+            # 不要说「无法归到具体区域」——那是在装傻。缺口明明就挂在这些
+            # 已知的地方（读不到的目录、没量完的区域、被预算截断的条目），
+            # 只是具体数值量不出来。说清归属比说"不知道"有用得多。
+            lines.append(
+                f'上面这些读不到 / 没量完的部分，实际体积比报出来的大，'
+                f'差额合计约 {format_size(residual)}；'
+                '另有少量是 NTFS 自身元数据（本来就不算文件体积）')
+        else:
+            lines.append(f'另有 {format_size(residual)} 无法归到具体区域，'
+                         '通常是 NTFS 元数据和系统保留空间')
+    return lines
+
+
+def coverage_detail(result, limit=None):
+    """盘面清单：每个顶层区域一行，带状态。给详情区/自测用。
+
+    这才是「整个盘」的形状。少一个区域，用户就会问「那它呢」。
+    """
+    cov = (result or {}).get('coverage') or {}
+    regions = list(cov.get('regions') or [])
+    if not regions:
+        return []
+    regions.sort(key=lambda r: (r.get('size') or 0), reverse=True)
+    if limit:
+        regions = regions[:limit]
+    lines = []
+    for r in regions:
+        state = REGION_STATE_TEXT.get(r['state'], r['state'])
+        size = format_size(r['size']) if r.get('size') is not None else '——'
+        lines.append(f'{size:>10}  {state:<5}  {r["name"]}')
+    return lines
 
 
 def _brief(name, limit=11):
@@ -1365,7 +1666,7 @@ def save_cache(result, path=None):
         return False
     path = path or CACHE_PATH
     payload = {
-        'version': 1,
+        'version': 2,               # v1 没有 coverage：旧缓存必须作废重扫
         'scanned_at': time.time(),
         'root': result.get('root'),
         'total': result.get('total'),
@@ -1374,6 +1675,7 @@ def save_cache(result, path=None):
         'health': result.get('health'),
         'level_bytes': result.get('level_bytes'),
         'group_bytes': result.get('group_bytes'),
+        'coverage': result.get('coverage'),
         'off_drive': result.get('off_drive') or [],
         'truncated': bool(result.get('truncated')),
         'items': result.get('items') or [],
@@ -1400,7 +1702,7 @@ def load_cache(path=None):
             data = json.load(fh)
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict) or data.get('version') != 1:
+    if not isinstance(data, dict) or data.get('version') != 2:
         return None
     if not data.get('items') or not data.get('scanned_at'):
         return None
