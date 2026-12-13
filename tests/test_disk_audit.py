@@ -283,6 +283,73 @@ def test_root_system_files_shape():
         assert rule['evidence']
 
 
+# ---------------------------------------------------------------- 系统结构占用（E 级）
+def _system_rule(label, path):
+    return [{
+        'label': label, 'hints': [('literal', path)],
+        'what': '测试条目', 'advice': '测试建议', 'evidence': ['测试规则'],
+    }]
+
+
+def test_scan_system_dirs_reports_level_e(tmp_path, monkeypatch):
+    """系统本体要出现在报告里，而且标成「动不得」而不是「可清理」。"""
+    win = tmp_path / 'Windows'
+    _touch(win / 'System32' / 'a.dll', 4096)
+    monkeypatch.setattr(disk_audit, 'SYSTEM_DIRS',
+                        _system_rule('Windows 本体', str(win)))
+
+    root = os.path.splitdrive(str(tmp_path))[0] + '/'
+    items = disk_audit.scan_system_dirs(root=root)
+    assert len(items) == 1
+    item = items[0]
+    assert item['level'] == 'E'
+    assert item['action'] == 'keep'      # 不能删，也不能搬
+    assert item['size'] >= 4096
+    assert item['source'] == 'system'
+
+
+def test_scan_system_dirs_skips_hardlink_dirs(tmp_path, monkeypatch):
+    """WinSxS / Installer 里是硬链接，算进来体积会虚高好几倍。
+
+    实测同一条目录：含硬链接 44.8G / 30.4 秒，跳过之后 10.0G / 0.2 秒。
+    """
+    win = tmp_path / 'Windows'
+    _touch(win / 'System32' / 'a.dll', 1000)
+    _touch(win / 'WinSxS' / 'big.dll', 100_000)
+    _touch(win / 'Installer' / 'msi.dat', 50_000)
+    monkeypatch.setattr(disk_audit, 'SYSTEM_DIRS',
+                        _system_rule('Windows 本体', str(win)))
+
+    root = os.path.splitdrive(str(tmp_path))[0] + '/'
+    items = disk_audit.scan_system_dirs(root=root)
+    assert items[0]['size'] == 1000      # 只剩 System32 里那一个文件
+
+
+def test_scan_system_dirs_ignores_other_drive(tmp_path, monkeypatch):
+    """Program Files 装在别的盘时，不该算进这个盘的结构占用。"""
+    here = tmp_path / 'Program Files'
+    _touch(here / 'app.exe', 2048)
+    monkeypatch.setattr(disk_audit, 'SYSTEM_DIRS',
+                        _system_rule('已装软件', str(here)))
+
+    assert disk_audit.scan_system_dirs(root='Z:/') == []
+
+
+def test_system_dirs_shape():
+    """规则表当数据钉住形状：每项都得说清是什么、为什么动不得。"""
+    assert disk_audit.SYSTEM_DIRS
+    for rule in disk_audit.SYSTEM_DIRS:
+        assert rule['label'] and rule['hints']
+        assert rule['what'] and rule['advice'] and rule['evidence']
+        assert 'level' not in rule       # 等级由扫描函数统一给 E，不散落在表里
+
+
+def test_hardlink_dirs_are_excluded():
+    """剪枝集合要覆盖已知的硬链接目录，漏一个体积就虚高一截。"""
+    for name in ('winsxs', 'installer', 'assembly', 'driverstore'):
+        assert name in disk_audit.SYSTEM_SKIP_DIRS
+
+
 # ---------------------------------------------------------------- 汇总
 def test_summary_line_mentions_levels_and_free():
     result = {
@@ -291,6 +358,17 @@ def test_summary_line_mentions_levels_and_free():
     }
     line = disk_audit.summary_line(result)
     assert 'A级' in line and 'B级' in line and '剩余' in line
+
+
+def test_summary_line_mentions_system_total():
+    """系统本体单独说一句，别让用户把它算进「能清多少」。"""
+    result = {
+        'level_bytes': {'A': 10, 'B': 0, 'C': 0, 'D': 0, 'E': 100},
+        'free': 5 * 1024 ** 3,
+    }
+    line = disk_audit.summary_line(result)
+    assert '系统本体' in line
+    assert 'E级' not in line
 
 
 def test_summary_line_flags_truncated_items():

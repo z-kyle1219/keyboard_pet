@@ -22,11 +22,13 @@ import disk_audit
 from logger import logger
 from pet_ui.theme import TEXT_DARK, TEXT_MUTED
 
-# 四级配色：A 绿（放心）/ B 金（想一下）/ C 灰（自己判断）/ D 蓝（只能搬或关）
+# 五级配色：A 绿（放心）/ B 金（想一下）/ C 灰（自己判断）/ D 蓝（只能搬或关）
+# E 用深灰：它不是「危险」，而是「不归你管」——系统本体和已装软件。
 LEVEL_COLORS = {'A': '#1d9e75', 'B': '#b5790b', 'C': '#8a8a8a',
-                'D': '#2f6fb5'}
+                'D': '#2f6fb5', 'E': '#5a6478'}
 LEVEL_TEXT = {'A': 'A 随时可删', 'B': 'B 删了要重建',
-              'C': 'C 自己判断', 'D': 'D 只能搬或关'}
+              'C': 'C 自己判断', 'D': 'D 只能搬或关',
+              'E': 'E 动不得'}
 
 POLL_MS = 120          # 队列轮询间隔
 ROWS_PER_POLL = 40     # 单次最多渲染多少行，避免一次性卡顿
@@ -123,6 +125,7 @@ class DiskMixin:
         tree.tag_configure('B', foreground=LEVEL_COLORS['B'])
         tree.tag_configure('C', foreground=LEVEL_COLORS['C'])
         tree.tag_configure('D', foreground=LEVEL_COLORS['D'])
+        tree.tag_configure('E', foreground=LEVEL_COLORS['E'])
         tree.tag_configure('odd', background='#ffffff')
         tree.tag_configure('even', background='#f7f8fa')
 

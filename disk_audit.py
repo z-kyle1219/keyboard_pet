@@ -30,6 +30,7 @@ from ctypes import wintypes
 DEFAULT_BUDGET = 40.0              # 整体扫描预算（秒）
 ITEM_BUDGET = 15.0                # 单项计量上限：uv/Docker 这类目录能吃掉几十秒
 DEPTH_LIMIT = 5                    # 模式扫描最大深度
+SYSTEM_ITEM_BUDGET = 6.0           # 系统目录单项上限：实测 <1s，留足余量给慢机器
 BIG_FILE_THRESHOLD = 500 * 1024 * 1024   # 大文件门槛（500MB）
 BIG_FILE_LIMIT = 30                # 大文件最多列几项
 
@@ -222,10 +223,15 @@ def _resolve(hint):
 #   B 删了要重建 —— 能删，但要等它重新下载/编译一会儿
 #   C 你自己判断 —— 我们只报告位置和大小，不下结论
 #   D 只能搬或关 —— 删了会出事，正确出路是迁走或关掉那个功能
+#   E 动不得     —— 系统本体和已装软件，删不能删、搬也搬不走，只报体积
+#
+# D 和 E 的区别不是程度，是性质：D 还有出路（搬/关），E 根本没有出路。
+# 混在一起会让人以为「Windows 也能搬到 D 盘」。
 #
 # 等级之外再挂一个 action：用户读完「这是什么」之后，下一步到底该做什么。
 # 缺省按等级推，个别条目（微信、休眠文件）由规则表自己指定。
-ACTION_BY_LEVEL = {'A': 'clean', 'B': 'clean', 'C': 'judge', 'D': 'move'}
+ACTION_BY_LEVEL = {'A': 'clean', 'B': 'clean', 'C': 'judge', 'D': 'move',
+                   'E': 'keep'}
 ACTION_TEXT = {
     'clean': '清（系统或软件会自己重建）',
     'move': '搬到别的盘（不是删）',
@@ -405,6 +411,61 @@ ROOT_SYSTEM_FILES = {
     },
 }
 
+
+# ------------------------------------------------------------
+# 系统结构占用（E 级）
+# ------------------------------------------------------------
+# 这一组不是「可清理项」，是「盘为什么满」的底账。
+# 没有它，用户看到「已用 244G，报告只解释了 44G」，剩下 200G 全是黑箱。
+#
+# 量法上有个必须做的取舍：整层跳过硬链接目录（WinSxS / Installer / assembly
+# / DriverStore / servicing / SoftwareDistribution / Temp）。
+# 这些目录里同一个文件挂多个名字，目录求和会把体积算成好几倍——实测含它们
+# 时 C:\Windows 是 44.8G / 30.4 秒，跳过之后是 10.0G / 0.2 秒。
+# 时间上快 150 倍，语义上更接近「真正占了多少盘」。
+# 代价要说清：这几个目录**确实还占着一些空间**，只是量不出来，
+# 所以 evidence 里必须写明「已排除」，不能让用户以为是精确值。
+SYSTEM_SKIP_DIRS = frozenset({
+    'winsxs', 'installer', 'assembly', 'driverstore', 'servicing',
+    'softwaredistribution', 'temp', 'prefetch',
+})
+
+SYSTEM_DIRS = [
+    {
+        'label': 'Windows 本体（C:\\Windows）',
+        'hints': [('env', 'SystemRoot'), ('windir', '')],
+        'what': '系统本体：System32、驱动、组件库都在这里，占了 C 盘一大块',
+        'advice': '不能删、不能搬。想让它变小只有两条路：系统自带的磁盘清理，'
+                  '以及 Dism 清理组件存储（管理员权限，清完不能卸载已装更新）',
+        'evidence': ['系统盘上的 Windows 目录',
+                     '已排除 WinSxS 等硬链接目录，实际占用略高于此数'],
+    },
+    {
+        'label': '已装软件（Program Files）',
+        'hints': [('env', 'ProgramFiles')],
+        'what': '64 位程序都装在这里，包括浏览器、Office、各种工具',
+        'advice': '不能整体删。要减只能卸载不用的软件（设置 → 应用 → 卸载），'
+                  '或装新软件时把安装路径改到别的盘',
+        'evidence': ['64 位程序的默认安装目录'],
+    },
+    {
+        'label': '已装软件（Program Files (x86)）',
+        'hints': [('env', 'ProgramFiles(x86)')],
+        'what': '32 位程序装在这里；很多国产软件和旧版工具都在这一份',
+        'advice': '同上：卸载不用的，或改安装路径。不要手工删目录，'
+                  '会留下卸不干净的注册表残留',
+        'evidence': ['32 位程序的默认安装目录'],
+    },
+    {
+        'label': '软件共享数据（ProgramData）',
+        'hints': [('env', 'ProgramData')],
+        'what': '软件共用的数据：安装包缓存、杀毒病毒库、更新残留都在这里',
+        'advice': '不能整体删。可以单独看里面的 Package Cache（装过软件的'
+                  '安装包缓存，通常能清几个 G），但别动其他软件的数据目录',
+        'evidence': ['所有用户共享的程序数据目录'],
+    },
+]
+
 # 名字模式：这些目录名在任何一台电脑上都一样，所以可以放心写死
 PATTERN_RULES = {
     'node_modules': {
@@ -548,19 +609,23 @@ EXT_RULES = {
 # ============================================================
 # 体积计算
 # ============================================================
-def _walk_size(path, deadline=None, min_age_days=0):
+def _walk_size(path, deadline=None, min_age_days=0, skip_names=None):
     """递归统计目录体积，同时记下「有没有读不到」和「多少在云端」。
 
-    三件事必须做对：
+    四件事必须做对：
     - 遇到联接/符号链接就跳过，否则 Docker 目录会让计数翻几倍；
     - 没权限、超时都不是 0，是「没量到」——两者混掉会让大户静默消失；
       还要分开记：一个是权限问题，一个是时间不够，说法完全不同；
-    - 网盘仅在线文件不算本地占用，但要说出来，不能当成不存在。
+    - 网盘仅在线文件不算本地占用，但要说出来，不能当成不存在；
+    - skip_names 里的目录名整层跳过（小写比较）。给系统目录用：WinSxS、
+      Installer 这些里面全是硬链接——同一个文件挂多个名字，沿用目录求和
+      会把体积算成好几倍（实测 C:\\Windows 44.8G → 10.0G，且快了 150 倍）。
     """
     total = 0
     cloud = 0
     denied = False
     truncated = False
+    skip = {n.lower() for n in (skip_names or ())}
     cutoff = (time.time() - min_age_days * 86400) if min_age_days else None
     stack = [path]
     while stack:
@@ -586,7 +651,8 @@ def _walk_size(path, deadline=None, min_age_days=0):
                 if _is_reparse_stat(st):
                     continue
                 if _is_dir_stat(st):
-                    stack.append(entry.path)
+                    if entry.name.lower() not in skip:
+                        stack.append(entry.path)
                     continue
                 if _is_cloud_stat(st):
                     cloud += st.st_size
@@ -597,12 +663,13 @@ def _walk_size(path, deadline=None, min_age_days=0):
             'cloud_bytes': cloud}
 
 
-def dir_size(path, deadline=None, min_age_days=0):
+def dir_size(path, deadline=None, min_age_days=0, skip_names=None):
     """递归统计目录体积（只要字节数）。"""
-    return _walk_size(path, deadline, min_age_days)['bytes']
+    return _walk_size(path, deadline, min_age_days,
+                      skip_names)['bytes']
 
 
-def path_size_ex(path, deadline=None, min_age_days=0):
+def path_size_ex(path, deadline=None, min_age_days=0, skip_names=None):
     """文件/目录的体积，外加「读不到」「没量完」「云占位」三个信号。
 
     L1 用它：读不到或者没量完都要报出来，不能让一条大户从列表里消失。
@@ -620,7 +687,7 @@ def path_size_ex(path, deadline=None, min_age_days=0):
                         'cloud_bytes': st.st_size}
             return {'bytes': st.st_size, 'denied': False, 'truncated': False,
                     'cloud_bytes': 0}
-        return _walk_size(path, deadline, min_age_days)
+        return _walk_size(path, deadline, min_age_days, skip_names)
     except OSError:
         return {'bytes': 0, 'denied': True, 'truncated': False,
                 'cloud_bytes': 0}
@@ -836,6 +903,62 @@ def scan_root_big(deadline=None, progress=None, root='C:/'):
     return items
 
 
+def scan_system_dirs(deadline=None, progress=None, root='C:/'):
+    """E 级：系统结构占用。只报体积，不给任何清理出路。
+
+    放最前面扫：这几项剪枝后通常 1 秒内完成，但如果机器上目录特别大，
+    也不能让它排在 uv 后面捡剩下的预算——那样会量成 0，比不报更糟。
+    """
+    items = []
+    for rule in SYSTEM_DIRS:
+        if _expired(deadline):
+            break
+        path = None
+        for hint in rule['hints']:
+            candidate = _resolve(hint)
+            if candidate and os.path.isdir(candidate):
+                path = candidate
+                break
+        if not path or not _on_drive(path, root):
+            continue            # 装到别的盘上的程序目录，不占这个盘
+        item_deadline = deadline
+        if deadline is not None:
+            item_deadline = min(deadline,
+                                time.monotonic() + SYSTEM_ITEM_BUDGET)
+        info = path_size_ex(path, item_deadline, skip_names=SYSTEM_SKIP_DIRS)
+        if info['bytes'] > 0:
+            value = info['bytes']
+        elif info['denied'] or info['truncated']:
+            value = None        # 没量到 ≠ 0
+        else:
+            continue
+
+        evidence = list(rule['evidence'])
+        if info['denied']:
+            evidence.append('部分子目录受系统保护读不到，这个数偏小')
+        if info['truncated']:
+            evidence.append('这次没量完，实际更大')
+
+        item = {
+            'path': path,
+            'name': rule['label'],
+            'size': value,
+            'denied': info['denied'],
+            'truncated': info['truncated'],
+            'cloud_bytes': info['cloud_bytes'],
+            'level': 'E',
+            'action': 'keep',
+            'what': rule['what'],
+            'advice': rule['advice'],
+            'evidence': evidence,
+            'orphan': False,
+            'source': 'system',
+        }
+        items.append(item)
+        _emit(progress, item)
+    return items
+
+
 def default_roots():
     """模式扫描的起点：用户目录。C 盘上的开发垃圾基本都在这儿。"""
     roots = []
@@ -976,6 +1099,9 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET):
     """
     deadline = time.monotonic() + budget
     items = []
+    # 系统结构占用最先量：剪枝后通常 1 秒内完成，而它一旦排在 uv 这类大户
+    # 后面，就可能捡不到预算只剩 0——量成 0 比不报更糟。
+    items.extend(scan_system_dirs(deadline, progress, root))
     known_items, off_drive = scan_known(deadline, progress, root)
     items.extend(known_items)
     items.extend(scan_root_big(deadline, progress, root))
@@ -998,7 +1124,7 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET):
 
     items.sort(key=lambda x: (x['size'] or 0), reverse=True)
     usage = disk_usage(root)
-    by_level = {'A': 0, 'B': 0, 'C': 0, 'D': 0}
+    by_level = {'A': 0, 'B': 0, 'C': 0, 'D': 0, 'E': 0}
     for it in items:
         by_level[it['level']] = (by_level.get(it['level'], 0)
                                  + (it['size'] or 0))
@@ -1024,6 +1150,11 @@ def summary_line(result):
         size = result['level_bytes'].get(level, 0)
         if size > 0:
             parts.append(f'{level}级 {format_size(size)}')
+    # E 级不是「能清的量」，是「盘被结构性占掉多少」——单独说一句，
+    # 免得用户把它和上面的可清理量加在一起算。
+    system = result['level_bytes'].get('E', 0)
+    if system > 0:
+        parts.append(f'系统本体 {format_size(system)}')
     if result.get('free') is not None:
         free = result['free']
         total = result.get('total')
