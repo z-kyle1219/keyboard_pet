@@ -74,10 +74,13 @@ class PetApp(AnimationMixin, PopupMixin, HeatmapMixin, TableMixin,
         # ---------- 左键入口面板（轨道卡片）----------
         self._orbit_win = None      # 面板窗口（防止叠加多个）
         self._orbit_h = 0           # 面板高度（点击命中与边界夹紧用）
-        self._orbit_hover = -1      # 当前悬停的卡片下标
+        self._orbit_hover = -1      # 兼容旧状态；轨道菜单以连续游标驱动
+        self._orbit_pos = 4.0       # 当前焦点卡片的连续位置
+        self._orbit_target = 4      # 滚轮动画目标条目
+        self._orbit_anim_after = None  # 轨道切换动画任务
         self._orbit_photo = None    # 面板图像（防 GC）
         self._orbit_canvas = None   # 面板画布
-        self._orbit_base = None     # 面板底 + 投影静帧缓存
+        self._orbit_base = None     # 兼容旧版静帧缓存
         # ---------- 天气状态 ----------
         self._weather_win = None    # 天气卡片窗口
         self._weather_state = None  # 由 main.py 注入的 WeatherState
