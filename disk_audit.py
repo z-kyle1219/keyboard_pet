@@ -44,6 +44,28 @@ BIG_FILE_LIMIT = 30                # 大文件最多列几项
 COVERAGE_BUDGET = 45.0             # 盘面盘点总预算（秒）
 COVERAGE_ITEM_BUDGET = 40.0        # 单个顶层区域上限
 
+# ---------- 分片计量 ----------
+# 一个目录几万个小文件，单项预算走不完，报出来的数字就成了「走到哪儿算
+# 哪儿」——实测同一个 uv 目录两次报 36.2G 和 42.4G，用户不知道该信哪个。
+# 切成片之后，每一片要么数全（数字确定、可缓存）要么明确标成没数完，
+# 下一次只补没数完的片，几轮之后自然收敛到真值。
+SHARD_BUDGET = 6.0          # 单个分片的时间上限
+# 第一层切开还不够。实测 uv 缓存下有个 archive-v0 装着 229 万个文件，
+# 它自己就是一个数不完的黑洞，永远写不进缓存、每次都从头数。所以对这种
+# 「第一层条目特别多」的分片再往下切一层，切到能数完的粒度。
+SHARD_SPLIT_AT = 200        # 第一层条目超过这个数，就再切一层
+# 层数要够深：uv 的 L1 路径下只有 1 个 cache 目录，cache 下 12 个，
+# 真正的大户在第三层（archive-v0 装着 229 万个文件）。只看第一层条目数
+# 会一路漏过去，所以还得靠「数不完就切」兜住。
+SHARD_MAX_DEPTH = 2         # 最多再往下切两层
+SHARD_MAX_AGE = 7 * 86400   # 分片缓存时间兜底：目录 mtime 看不到深层文件的变动
+# mtime 不能拿浮点数比相等：刚写过的文件，scandir 枚举到的 mtime 和紧接着
+# stat 出来的能差一两毫秒（延迟写回）。精确比较会让缓存莫名其妙失效。
+# 1 秒的容差远小于「内容真的变了」的时间尺度，漏判风险可以忽略。
+SHARD_MTIME_TOLERANCE = 1.0
+SHARD_CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                'shard_cache.json')
+
 # ---------- 结果缓存 ----------
 # 缓存的问题从来不是「旧」，是「旧而你不知道」。
 # 所以判据不看时间，看剩余空间：盘上没进没出，上次的结论就还成立。
@@ -1122,6 +1144,222 @@ def path_size(path, deadline=None, min_age_days=0):
     return path_size_ex(path, deadline, min_age_days)['bytes']
 
 
+class ShardCache:
+    """已完成分片的体积记录：同一个分片不必每轮重数。
+
+    「下次接着数」不是把遍历栈存下来再恢复——目录内容随时在变，存下来的
+    位置很快就失效。真正值得复用的是「这一片已经数全了，体积是这么多」
+    这个结论，外加它的失效判据：
+
+        mtime 变了  → 这一片的内容动过，结论作废
+        age 口径不同 → 「只算 7 天前的文件」和「全算」不能混用
+        放太久了    → 目录 mtime 只看直接子项增删，深层改动看不见
+
+    不记「数了一半」的片：半截的体积和半截的目录对不上，存下来只会在
+    下次给出一个更歪的数。没数完就下次重来。
+    """
+
+    def __init__(self, path=None):
+        self.path = path or SHARD_CACHE_PATH
+        self.data = {}
+        self.dirty = False
+        self._loaded = False
+
+    def _ensure(self):
+        if self._loaded:
+            return
+        self._loaded = True
+        try:
+            with open(self.path, 'r', encoding='utf-8') as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
+            return                      # 没有、损坏，都当没缓存
+        if isinstance(raw, dict) and raw.get('version') == 1:
+            shards = raw.get('shards')
+            if isinstance(shards, dict):
+                self.data = shards
+
+    def get(self, path, mtime, age_days=0, now=None):
+        """命中返回 (本地字节, 云端字节)，否则 None。"""
+        self._ensure()
+        rec = self.data.get(_norm_path(path))
+        if not isinstance(rec, dict):
+            return None
+        recorded = rec.get('mtime')
+        if recorded is None or abs(recorded - mtime) > SHARD_MTIME_TOLERANCE:
+            return None
+        if rec.get('age') != age_days:
+            return None
+        now = time.time() if now is None else now
+        if now - (rec.get('at') or 0) > SHARD_MAX_AGE:
+            return None
+        return rec.get('bytes') or 0, rec.get('cloud') or 0
+
+    def put(self, path, mtime, size, cloud=0, age_days=0, now=None):
+        self._ensure()
+        self.data[_norm_path(path)] = {
+            'mtime': mtime,
+            'bytes': size,
+            'cloud': cloud,
+            'age': age_days,
+            'at': time.time() if now is None else now,
+        }
+        self.dirty = True
+
+    def save(self):
+        """落盘。失败只返回 False——缓存写不进去大不了下次多数几片。"""
+        if not self.dirty:
+            return False
+        payload = {'version': 1, 'shards': self.data}
+        tmp = str(self.path) + '.tmp'
+        try:
+            with open(tmp, 'w', encoding='utf-8') as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+            os.replace(tmp, self.path)
+            self.dirty = False
+            return True
+        except (OSError, TypeError, ValueError):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return False
+
+
+def _count_entries(path, cap):
+    """数目录有几个直接子项；到 cap 就提前收工。
+
+    只用来判断「这一片是不是太大、要不要再往下切」，不需要精确值——
+    archive-v0 下面两千多项，数到 201 就够了。
+    """
+    try:
+        with os.scandir(path) as it:
+            count = 0
+            for _ in it:
+                count += 1
+                if count > cap:
+                    return count
+        return count
+    except OSError:
+        return 0
+
+
+def path_size_sharded(path, deadline=None, min_age_days=0, shard_cache=None,
+                      depth=0):
+    """分片计量：按子目录切开，每片单独计时、单独交代。
+
+    要解决的不是「怎么更快」，是「两次报的数为什么不一样」。原来的做法
+    是整块量、timeout 一停就交账，于是同一块盘扫两次能差出几个 GB——
+    那不是测量误差，是抽到哪儿算哪儿。切开之后，「停在哪」变成了
+    「哪几片数全了」，后者是稳定的、可缓存的、能跨轮累积的。
+
+    文件不切片：stat 一个文件是微秒级，为它单独计时没有意义。只有子目录
+    才是一个可能数不完的单位。
+
+    已完成的分片不占预算——这是「下次接着数」真正生效的地方：命中缓存的
+    片直接读结论，剩下的时间全留给还没数完的片。几轮之后全部命中，一次
+    扫描就退化成几次 scandir。
+
+    大分片还要再切一层（depth 最多到 SHARD_MAX_DEPTH）：uv 的 archive-v0
+    一个目录装着 229 万个文件，把它当成一片，它永远是「没数完」，也就永远
+    进不了缓存、每次从头数——数字会卡在一个数上不动。切到它下面那几千个
+    子目录，每个几毫秒就能数完，缓存才攒得起来。
+    """
+    zero = {'bytes': 0, 'denied': False, 'truncated': False,
+            'cloud_bytes': 0, 'shards_total': 0, 'shards_done': 0,
+            'shards_cached': 0, 'shards_partial': 0}
+    try:
+        if not os.path.isdir(path):
+            info = path_size_ex(path, deadline, min_age_days)
+            info.update({'shards_total': 0, 'shards_done': 0,
+                         'shards_cached': 0, 'shards_partial': 0})
+            return info
+        entries = list(os.scandir(path))
+    except OSError:
+        return dict(zero, denied=True)
+
+    cutoff = (time.time() - min_age_days * 86400) if min_age_days else None
+    total = 0
+    cloud = 0
+    denied = False
+    dirs = []
+    for entry in entries:
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            denied = True
+            continue
+        if _is_reparse_stat(st):
+            continue
+        if _is_dir_stat(st):
+            dirs.append((entry.path, st.st_mtime))
+            continue
+        if _is_cloud_stat(st):
+            cloud += st.st_size
+        elif cutoff is None or st.st_mtime < cutoff:
+            total += st.st_size
+
+    done = cached = partial = 0
+    for shard_path, mtime in dirs:
+        hit = None
+        if shard_cache is not None:
+            hit = shard_cache.get(shard_path, mtime, min_age_days)
+        if hit is not None:
+            total += hit[0]
+            cloud += hit[1]
+            done += 1
+            cached += 1
+            continue
+        if _expired(deadline):
+            partial += 1
+            continue
+        # 每片自己一个上限，而不是把剩余时间平均分给剩下的片：片一多，
+        # 平均分下来每片只有零点几秒，结果是一片都数不完。
+        if (depth < SHARD_MAX_DEPTH
+                and _count_entries(shard_path, SHARD_SPLIT_AT)
+                > SHARD_SPLIT_AT):
+            # 需要切开，说明这一片特别大。这时候不能再给它 6 秒的小限额：
+            # uv 的 archive-v0 有 229 万个文件，每轮只推进两千分之一，等到
+            # 天荒地老也追不上。让它用父级剩下的预算，一次能推多远推多远。
+            info = path_size_sharded(shard_path, deadline, min_age_days,
+                                     shard_cache, depth + 1)
+        else:
+            shard_deadline = None
+            if deadline is not None:
+                shard_deadline = min(deadline,
+                                     time.monotonic() + SHARD_BUDGET)
+            info = _walk_size(shard_path, shard_deadline, min_age_days)
+            if info['truncated'] and depth < SHARD_MAX_DEPTH:
+                # 数不完，说明它比看上去大得多：uv 的 cache 只有 12 个子项，
+                # 底下却有两百万个文件，光看第一层条目数根本看不出来。
+                # 已经花的几秒算沉没成本，切开重数——换来的是「能缓存」。
+                sub = path_size_sharded(shard_path, deadline, min_age_days,
+                                        shard_cache, depth + 1)
+                if not sub['truncated'] or sub['bytes'] > info['bytes']:
+                    info = sub
+        total += info['bytes']
+        cloud += info['cloud_bytes']
+        denied = denied or info['denied']
+        if info['truncated']:
+            partial += 1            # 没数完，不写缓存：半截的数字不能用
+        else:
+            done += 1
+            if shard_cache is not None:
+                shard_cache.put(shard_path, mtime, info['bytes'],
+                                info['cloud_bytes'], min_age_days)
+
+    return {
+        'bytes': total,
+        'denied': denied,
+        'truncated': partial > 0,
+        'cloud_bytes': cloud,
+        'shards_total': len(dirs),
+        'shards_done': done,
+        'shards_cached': cached,
+        'shards_partial': partial,
+    }
+
+
 # ============================================================
 # L3：内容特征（判断「有主人还是残骸」）
 # ============================================================
@@ -1215,12 +1453,15 @@ def _emit(progress, item):
             pass
 
 
-def scan_known(deadline=None, progress=None, root='C:/'):
+def scan_known(deadline=None, progress=None, root='C:/', shard_cache=None):
     """L1：按规则表查已知位置。毫秒级，用户先看到的就是这些。
 
     返回 (本盘条目, 落在别的盘的条目)。
     不在本盘的东西绝不混进体积合计——它不占这个盘，
     但也要说出来，否则用户会以为「我的微信哪去了」。
+
+    shard_cache 传进来时，大目录按分片量（见 path_size_sharded）：已数全
+    的片直接读结论，剩下的时间留给没数完的片，几轮之后收敛到真值。
     """
     items = []
     off_drive = []
@@ -1246,7 +1487,8 @@ def scan_known(deadline=None, progress=None, root='C:/'):
             item_deadline = deadline
             if deadline is not None:
                 item_deadline = min(deadline, time.monotonic() + ITEM_BUDGET)
-            info = path_size_ex(path, item_deadline, age_days)
+            info = path_size_sharded(path, item_deadline, age_days,
+                                     shard_cache)
             if info['bytes'] > 0 or info['cloud_bytes'] > 0:
                 value = info['bytes']
             elif info['denied'] or info['truncated']:
@@ -1261,7 +1503,23 @@ def scan_known(deadline=None, progress=None, root='C:/'):
                 evidence.append('有子目录读不到，这个数偏小')
             if info['truncated']:
                 advice += '（这次没量完，实际更大）'
-                evidence.append('扫描时间不够，没走完整个目录')
+                shards = info.get('shards_total') or 0
+                if shards > 1:
+                    evidence.append(
+                        f'分片计量：{info["shards_done"]} / {shards} '
+                        f'片已数全，还有 {info["shards_partial"]} 片没数完，'
+                        '下次扫描接着数')
+                elif shards == 1:
+                    evidence.append(
+                        '分片计量：这一整块还没数完，已经数到的部分会留着，'
+                        '下次扫描接着数')
+                else:
+                    evidence.append('扫描时间不够，没走完整个目录')
+            elif info.get('shards_total', 0) > 1:
+                evidence.append(
+                    f'分片计量：{info["shards_total"]} 片全部数全'
+                    + (f'，其中 {info["shards_cached"]} 片沿用了上轮的结论'
+                       if info.get('shards_cached') else ''))
             if info['cloud_bytes'] > 0:
                 advice += (f'其中 {format_size(info["cloud_bytes"])} 是网盘'
                            '「仅在线」文件，本来就不占本地')
@@ -1673,10 +1931,14 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET,
     """
     deadline = time.monotonic() + budget
     items = []
+    # 分片缓存跨轮累积：这次数全的片，下次不必再数。放在这里而不是模块级
+    # 是为了让测试能换一个路径，也避免一次扫描的中间状态泄漏到下一次。
+    shard_cache = ShardCache()
     # 系统结构占用最先量：剪枝后通常 1 秒内完成，而它一旦排在 uv 这类大户
     # 后面，就可能捡不到预算只剩 0——量成 0 比不报更糟。
     items.extend(scan_system_dirs(deadline, progress, root))
-    known_items, off_drive = scan_known(deadline, progress, root)
+    known_items, off_drive = scan_known(deadline, progress, root,
+                                        shard_cache)
     items.extend(known_items)
     items.extend(scan_root_big(deadline, progress, root))
     items.extend(scan_tree(None, deadline, progress))
@@ -1723,6 +1985,9 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET,
         usage[1] if usage else None,
         sum(by_level.values()),
     )
+    # 写分片缓存：把这次数全的片留给下一次。失败不处理——内部已兜住，
+    # 最坏结果就是下次重数。
+    shard_cache.save()
     return {
         'root': root,
         'total': usage[0] if usage else None,

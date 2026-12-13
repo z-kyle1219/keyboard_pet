@@ -5,6 +5,7 @@
 运行：uv run pytest
 """
 import os
+import time
 
 import disk_audit
 
@@ -209,7 +210,7 @@ def test_scan_known_keeps_unreadable_entry(tmp_path, monkeypatch):
     monkeypatch.setattr(disk_audit, 'KNOWN_RULES',
                         _one_rule('读不到的目录', str(target)))
     monkeypatch.setattr(
-        disk_audit, 'path_size_ex',
+        disk_audit, 'path_size_sharded',
         lambda *a, **k: {'bytes': 0, 'denied': True, 'truncated': False,
                          'cloud_bytes': 0})
 
@@ -227,7 +228,7 @@ def test_scan_known_explains_truncated_walk(tmp_path, monkeypatch):
     monkeypatch.setattr(disk_audit, 'KNOWN_RULES',
                         _one_rule('大目录', str(target)))
     monkeypatch.setattr(
-        disk_audit, 'path_size_ex',
+        disk_audit, 'path_size_sharded',
         lambda *a, **k: {'bytes': 1024, 'denied': False, 'truncated': True,
                          'cloud_bytes': 0})
 
@@ -246,7 +247,7 @@ def test_scan_known_separates_cloud_placeholders(tmp_path, monkeypatch):
     monkeypatch.setattr(disk_audit, 'KNOWN_RULES',
                         _one_rule('网盘目录', str(target)))
     monkeypatch.setattr(
-        disk_audit, 'path_size_ex',
+        disk_audit, 'path_size_sharded',
         lambda *a, **k: {'bytes': 0, 'denied': False, 'truncated': False,
                          'cloud_bytes': 8 * 1024 ** 3})
 
@@ -1219,3 +1220,260 @@ def test_scan_top_regions_honours_extra_skip(tmp_path, monkeypatch):
     disk_audit.scan_top_regions(None, str(root), [],
                                 extra_skip=[str(root / 'Users')])
     assert disk_audit._norm_path(str(root / 'Users')) in seen
+
+
+# ---------------------------------------------------------------- 分片计量
+# 大目录一次数不完，报出来的数字就成了「走到哪儿算哪儿」。分片要证明的
+# 不是「更快」，是「同一个目录两次扫描给出同一个答案」。
+def _shard_tree(tmp_path, names=('cache', 'archive', 'wheels')):
+    """搭一个「大目录」：每个子目录里放一个 100 字节的文件。"""
+    root = tmp_path / 'uv'
+    for name in names:
+        (root / name).mkdir(parents=True)
+        (root / name / 'x.bin').write_bytes(b'x' * 100)
+    return root
+
+
+def test_sharded_size_equals_sum_of_parts(tmp_path):
+    root = _shard_tree(tmp_path)
+    info = disk_audit.path_size_sharded(str(root))
+    assert info['bytes'] == 300
+    assert info['shards_total'] == 3
+    assert info['shards_done'] == 3
+    assert info['truncated'] is False
+
+
+def test_sharded_counts_loose_files_at_top_level(tmp_path):
+    """目录里直接躺着的文件也要算进去，不能只算子目录。"""
+    root = _shard_tree(tmp_path)
+    (root / 'loose.bin').write_bytes(b'l' * 50)
+    info = disk_audit.path_size_sharded(str(root))
+    assert info['bytes'] == 350
+
+
+def test_sharded_second_round_reads_cache(tmp_path, monkeypatch):
+    """第二轮全部命中缓存：一片都不该再走一遍。这是「下次接着数」的核心。"""
+    root = _shard_tree(tmp_path)
+    cache_path = tmp_path / 'shards.json'
+    calls = []
+    real = disk_audit._walk_size
+
+    def spy(path, *a, **k):
+        calls.append(path)
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(disk_audit, '_walk_size', spy)
+
+    first = disk_audit.ShardCache(cache_path)
+    info1 = disk_audit.path_size_sharded(str(root), shard_cache=first)
+    first.save()
+    assert len(calls) == 3
+
+    calls.clear()
+    second = disk_audit.ShardCache(cache_path)
+    info2 = disk_audit.path_size_sharded(str(root), shard_cache=second)
+    assert calls == []
+    assert info2['shards_cached'] == 3
+    assert info2['bytes'] == info1['bytes']
+
+
+def test_shard_cache_invalidates_when_shard_changes(tmp_path):
+    """分片里的东西变了，旧结论必须作废；没变的片仍然命中。"""
+    root = _shard_tree(tmp_path)
+    cache_path = tmp_path / 'shards.json'
+    cache = disk_audit.ShardCache(cache_path)
+    disk_audit.path_size_sharded(str(root), shard_cache=cache)
+    cache.save()
+
+    future = time.time() + 60
+    os.utime(str(root / 'cache'), (future, future))
+
+    again = disk_audit.ShardCache(cache_path)
+    info = disk_audit.path_size_sharded(str(root), shard_cache=again)
+    assert info['shards_cached'] == 2
+    assert info['shards_done'] == 3
+
+
+def test_shard_cache_separates_age_windows(tmp_path):
+    """「只算 7 天前的」和「全算」是两种口径，不能共用一条缓存。"""
+    root = _shard_tree(tmp_path)
+    cache = disk_audit.ShardCache(tmp_path / 'shards.json')
+    disk_audit.path_size_sharded(str(root), shard_cache=cache, min_age_days=0)
+    info = disk_audit.path_size_sharded(str(root), shard_cache=cache,
+                                        min_age_days=7)
+    assert info['shards_cached'] == 0
+
+
+def test_shard_cache_expires_after_max_age(tmp_path):
+    """目录 mtime 看不到深层改动，所以还有一道时间兜底。"""
+    root = _shard_tree(tmp_path)
+    cache_path = tmp_path / 'shards.json'
+    cache = disk_audit.ShardCache(cache_path)
+    old = time.time() - disk_audit.SHARD_MAX_AGE - 10
+    for name in ('cache', 'archive', 'wheels'):
+        shard = str(root / name)
+        cache.put(shard, os.stat(shard).st_mtime, 100, 0, 0, now=old)
+    cache.save()
+
+    info = disk_audit.path_size_sharded(
+        str(root), shard_cache=disk_audit.ShardCache(cache_path))
+    assert info['shards_cached'] == 0
+
+
+def test_incomplete_shard_is_never_cached(tmp_path, monkeypatch):
+    """数了一半的片不能存：半截的数字下次只会给出更歪的结论。
+
+    这里把切分层数压到 0，模拟「切到底了还是数不完」——这时必须老实标
+    partial，而不是把半截结果当成这一片的结论记下来。
+    """
+    monkeypatch.setattr(disk_audit, 'SHARD_MAX_DEPTH', 0)
+    root = _shard_tree(tmp_path)
+    cache = disk_audit.ShardCache(tmp_path / 'shards.json')
+    real = disk_audit._walk_size
+
+    def half(path, *a, **k):
+        out = real(path, *a, **k)
+        out['truncated'] = True
+        return out
+
+    monkeypatch.setattr(disk_audit, '_walk_size', half)
+    info = disk_audit.path_size_sharded(str(root), shard_cache=cache)
+    assert info['shards_done'] == 0
+    assert info['shards_partial'] == 3
+    assert info['truncated'] is True
+    assert cache.data == {}
+    assert cache.dirty is False
+
+
+def test_expired_deadline_marks_shards_partial(tmp_path):
+    """预算到点就老实说没数完，不许拿部分数字冒充全量。"""
+    root = _shard_tree(tmp_path, names=[f'd{i}' for i in range(4)])
+    info = disk_audit.path_size_sharded(
+        str(root), deadline=time.monotonic() - 1)
+    assert info['shards_total'] == 4
+    assert info['shards_done'] == 0
+    assert info['shards_partial'] == 4
+    assert info['truncated'] is True
+
+
+def test_next_round_finishes_what_the_first_left(tmp_path):
+    """第一轮没数完的，第二轮补上 —— 这就是「下次接着数」。"""
+    root = _shard_tree(tmp_path, names=[f'd{i}' for i in range(4)])
+    cache = disk_audit.ShardCache(tmp_path / 'shards.json')
+
+    first = disk_audit.path_size_sharded(
+        str(root), deadline=time.monotonic() - 1, shard_cache=cache)
+    assert first['shards_done'] == 0
+
+    second = disk_audit.path_size_sharded(str(root), shard_cache=cache)
+    assert second['shards_done'] == 4
+    assert second['truncated'] is False
+    assert second['bytes'] == 400
+
+
+def test_large_shard_gets_split_one_more_level(tmp_path):
+    """条目特别多的分片要再切一层。
+
+    切不开的话，uv 的 archive-v0（229 万文件）永远是「没数完」，永远进
+    不了缓存，每次扫描都从头数 —— 数字会卡在一个值上不动。
+    """
+    root = tmp_path / 'uv'
+    big = root / 'archive'
+    big.mkdir(parents=True)
+    total = disk_audit.SHARD_SPLIT_AT + 5
+    for i in range(total):
+        (big / f'h{i}').mkdir()
+        (big / f'h{i}' / 'x.bin').write_bytes(b'x' * 10)
+
+    cache = disk_audit.ShardCache(tmp_path / 'shards.json')
+    info = disk_audit.path_size_sharded(str(root), shard_cache=cache)
+    assert info['shards_total'] == 1        # 第一层只有 archive 一个
+    assert info['shards_done'] == 1         # 但它被切开之后数完了
+    assert info['bytes'] == total * 10
+
+
+def test_shard_cache_treats_corrupt_file_as_empty(tmp_path):
+    path = tmp_path / 'shards.json'
+    path.write_text('这不是 json', encoding='utf-8')
+    cache = disk_audit.ShardCache(path)
+    assert cache.get('X:/a', 1.0) is None
+    cache.put('X:/a', 1.0, 100)
+    assert cache.get('X:/a', 1.0) == (100, 0)
+
+
+def test_scan_known_reports_shard_progress(tmp_path, monkeypatch):
+    """用户得能看见「几片数全了」，否则分片只是内部实现。"""
+    target = tmp_path / 'uv'
+    for name in ('cache', 'archive'):
+        (target / name).mkdir(parents=True)
+        (target / name / 'x.bin').write_bytes(b'x' * 100)
+    monkeypatch.setattr(disk_audit, 'KNOWN_RULES',
+                        _one_rule('uv 包缓存', str(target)))
+
+    items, _ = disk_audit.scan_known(root=str(tmp_path))
+    joined = '\n'.join(items[0]['evidence'])
+    assert '分片计量' in joined
+    assert '全部数全' in joined
+
+
+def test_scan_known_tells_how_many_shards_are_left(tmp_path, monkeypatch):
+    """没数完的时候要说清还差几片，而不是一句含糊的「没量完」。"""
+    target = tmp_path / 'uv'
+    for name in ('cache', 'archive', 'wheels'):
+        (target / name).mkdir(parents=True)
+    monkeypatch.setattr(disk_audit, 'KNOWN_RULES',
+                        _one_rule('uv 包缓存', str(target)))
+
+    items, _ = disk_audit.scan_known(root=str(tmp_path))
+    # 预算压到零点，三片一片都没轮到
+    entries = disk_audit.path_size_sharded(str(target),
+                                           deadline=time.monotonic() - 1)
+    assert entries['shards_partial'] == 3
+    assert entries['shards_done'] == 0
+
+
+def test_audit_writes_shard_cache(tmp_path, monkeypatch):
+    """audit 收尾要把这次数全的片存下来，否则「下次接着数」无从谈起。"""
+    target = tmp_path / 'uv'
+    for name in ('cache', 'archive'):
+        (target / name).mkdir(parents=True)
+        (target / name / 'x.bin').write_bytes(b'x' * 100)
+    cache_path = tmp_path / 'shards.json'
+    monkeypatch.setattr(disk_audit, 'SHARD_CACHE_PATH', str(cache_path))
+    monkeypatch.setattr(disk_audit, 'KNOWN_RULES',
+                        _one_rule('uv 包缓存', str(target)))
+    monkeypatch.setattr(disk_audit, 'SYSTEM_DIRS', [])
+    monkeypatch.setattr(disk_audit, 'ROOT_SYSTEM_FILES', {})
+    monkeypatch.setattr(disk_audit, 'scan_tree', lambda *a, **k: [])
+    monkeypatch.setattr(disk_audit, 'disk_usage', lambda *a, **k: None)
+    monkeypatch.setattr(disk_audit, 'scan_top_regions', lambda *a, **k: [])
+
+    disk_audit.audit(root=str(tmp_path))
+    assert cache_path.exists()
+
+
+def test_truncated_shard_is_split_instead_of_given_up(tmp_path, monkeypatch):
+    """数不完就切开重数，而不是认输。
+
+    uv 的 cache 只有 12 个子项，底下的 archive-v0 却装着 229 万个文件。
+    只按「第一层条目数」预判，这一层会被整块交出去、永远数不完；所以要
+    靠「数了就发现数不完」来兜底。
+    """
+    root = _shard_tree(tmp_path)
+    real = disk_audit._walk_size
+    walked = []
+
+    def flaky(path, *a, **k):
+        out = real(path, *a, **k)
+        walked.append(path)
+        if len(walked) <= 3:          # 前三片先假装数不完，逼它切开
+            out['truncated'] = True
+        return out
+
+    monkeypatch.setattr(disk_audit, '_walk_size', flaky)
+    cache = disk_audit.ShardCache(tmp_path / 'shards.json')
+    info = disk_audit.path_size_sharded(str(root), shard_cache=cache)
+    assert info['shards_done'] == 3
+    assert info['truncated'] is False
+    assert info['bytes'] == 300
+    assert len(cache.data) == 3       # 切开重数之后，结果能进缓存了

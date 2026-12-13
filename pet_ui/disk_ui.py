@@ -35,6 +35,20 @@ POLL_MS = 120          # 队列轮询间隔
 ROWS_PER_POLL = 40     # 单次最多渲染多少行，避免一次性卡顿
 
 
+def size_text(item):
+    """表格里的大小文案。没量完的数字前面加「≥」。
+
+    36.2 GB 精确到小数点后一位，任何人看了都会当成测量结果；它实际的含义
+    是「数到 36.2 就收工了」。不加这个符号，同一个数字和旁边那句「这次没
+    量完，实际更大」是互相打架的。
+    """
+    size = item.get('size')
+    text = disk_audit.format_size(size)
+    if item.get('truncated') and size is not None:
+        return '≥ ' + text
+    return text
+
+
 class DiskMixin:
     """提供 _show_disk_audit：C 盘只读体检窗口。"""
 
@@ -356,7 +370,7 @@ class DiskMixin:
         self._disk_tree.insert(
             '', 'end', iid=str(index),
             values=(item['name'],
-                    disk_audit.format_size(item['size']),
+                    size_text(item),
                     LEVEL_TEXT.get(item['level'], '-'),
                     item['what']),
             tags=tags,
@@ -395,7 +409,7 @@ class DiskMixin:
             tree.insert(
                 '', 'end', iid=str(index),
                 values=(item['name'],
-                        disk_audit.format_size(item['size']),
+                        size_text(item),
                         LEVEL_TEXT.get(item['level'], '-'),
                         item['what']),
                 tags=tags,
