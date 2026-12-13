@@ -448,6 +448,33 @@ ACTION_TEXT = {
 }
 
 # ------------------------------------------------------------
+# 排序口径：先按「敢不敢动」，同档再按体积
+# ------------------------------------------------------------
+# 这张表是给「盘红了、想马上腾出地方」的人看的，所以第一行必须是
+# 他现在就能动手、动完还不用操心的东西。
+LEVEL_ORDER = ('A', 'B', 'C', 'D', 'E')
+_LEVEL_RANK = {level: rank for rank, level in enumerate(LEVEL_ORDER)}
+
+
+def sort_items(items):
+    """按动手顺序排明细：A 在前、E 在后，同档大的先看。
+
+    为什么不整体按体积倒序：那样最靠前的两行会是 pagefile.sys（28G，
+    D 级只能搬）和 Windows 本体（35G，E 级动不得）——用户打开第一眼
+    看到的东西，恰恰是他动不了的。列表的读法应该是「从上往下，一条比
+    一条难处理」，而不是「一条比一条大」。
+
+    同档内仍按体积倒序：既然都能删，先删大的效率最高。
+
+    没量到体积（size=None）的排在本档最后，但不会跨档——「没量到 ≠ 0」，
+    它不能因为拿不到数字就被挤到别的等级里去。
+    """
+    return sorted(items, key=lambda x: (
+        _LEVEL_RANK.get(x.get('level'), len(LEVEL_ORDER)),
+        -(x.get('size') or 0),
+    ))
+
+# ------------------------------------------------------------
 # 归属维度：等级回答「删了会怎样」，归属回答「这是哪一类开销」
 # ------------------------------------------------------------
 # 两个维度互相独立，都要有：
@@ -1590,7 +1617,9 @@ def audit(root='C:/', progress=None, budget=DEFAULT_BUDGET,
         if not it.get('group'):
             it['group'] = _group_of(it)
 
-    items.sort(key=lambda x: (x['size'] or 0), reverse=True)
+    # 排序是报告的一部分，不是展示细节：用户读这张表的顺序决定了
+    # 他先动什么。口径见 sort_items。
+    items = sort_items(items)
     usage = disk_usage(root)
     by_level = {'A': 0, 'B': 0, 'C': 0, 'D': 0, 'E': 0}
     by_group = {}
