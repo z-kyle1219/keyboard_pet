@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import requests
+import api_settings
 
 from config import BASE_DIR
 from logger import logger
@@ -145,11 +146,10 @@ def clear_cache():
 # 翻译
 # ============================================================
 def _config():
-    return (os.environ.get(ENV_APPID, "").strip(),
-            os.environ.get(ENV_KEY, "").strip())
+    return api_settings.value(ENV_APPID), api_settings.value(ENV_KEY)
 
 
-def translate(text, timeout=TIMEOUT):
+def translate(text, timeout=TIMEOUT, *, credentials=None):
     """把文本翻译成另一种语言，永远返回 TranslateResult，不抛异常。
 
     参数：
@@ -170,15 +170,15 @@ def translate(text, timeout=TIMEOUT):
             error=f"太长了（上限 {MAX_CHARS} 字），挑一段再翻吧",
         )
 
-    appid, secret = _config()
+    appid, secret = credentials if credentials is not None else _config()
     if not appid or not secret:
         return TranslateResult(
             False, src=src, direction=direction,
-            error="请配置百度翻译环境变量 BAIDU_APPID 和 BAIDU_KEY",
+            error="请在「API 设置」填写百度翻译 APPID 和 API Key",
         )
 
     key = (direction, src)
-    hit = _cache_get(key)
+    hit = _cache_get(key) if credentials is None else None
     if hit is not None:
         return TranslateResult(True, src=hit[0], dst=hit[1],
                                direction=direction, cached=True)
@@ -201,18 +201,18 @@ def translate(text, timeout=TIMEOUT):
         data = resp.json()
     except Exception:
         # 网络不通 / 超时 / 返回不是 JSON：统一兜底，不往上抛
-        logger.exception("翻译请求失败")
+        logger.warning("翻译请求失败")
         return TranslateResult(False, src=src, direction=direction,
                                error="网络不通，稍后再试")
 
     if not isinstance(data, dict):
-        logger.warning("翻译返回格式异常：%r", data)
+        logger.warning("翻译返回格式异常")
         return TranslateResult(False, src=src, direction=direction,
                                error="翻译服务返回异常")
 
     if data.get("error_code"):
         code = str(data["error_code"])
-        logger.warning("百度翻译错误 %s：%s", code, data.get("error_msg"))
+        logger.warning("百度翻译返回错误")
         return TranslateResult(
             False, src=src, direction=direction,
             error=_ERROR_HINTS.get(code) or data.get("error_msg")
@@ -230,7 +230,8 @@ def translate(text, timeout=TIMEOUT):
     if src_lang in ("zh", "en"):
         direction = "zh2en" if src_lang == "zh" else "en2zh"
 
-    _cache_put(key, (src, dst))
+    if credentials is None:
+        _cache_put(key, (src, dst))
     return TranslateResult(True, src=src, dst=dst, direction=direction)
 
 

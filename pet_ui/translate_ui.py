@@ -287,6 +287,10 @@ class TranslateMixin:
     # ========================================================
     def _show_translate(self):
         """打开/聚焦翻译输入窗口。"""
+        for name, value in zip((translate.ENV_APPID, translate.ENV_KEY), translate._config()):
+            if not value:
+                self._open_api_settings(name)
+                return
         win = getattr(self, '_translate_win', None)
         if win is not None:
             try:

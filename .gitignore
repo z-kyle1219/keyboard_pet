@@ -115,6 +115,8 @@ assets/user/
 
 # 记住「上次选了哪个头像」，只是一行路径，但属于本机状态，不入库
 icon_state.json
+api_settings.json
+api_settings.tmp
 
 # ===================== 说明 =====================
 # uv.lock / pyproject.toml / requirements.txt 建议提交，用于锁定与复现依赖，故不忽略。

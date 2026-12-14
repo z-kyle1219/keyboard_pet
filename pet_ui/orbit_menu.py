@@ -50,6 +50,7 @@ class OrbitMixin:
            ('琥珀', '_show_vault', 'diamond')] if sys.platform == 'win32' else []),
         ('翻译', '_show_translate', 'text'),
         ('天气', '_open_weather', 'weather'),
+        ('API 设置', '_open_api_settings', 'text'),
         ('换头像', '_show_icon_menu', 'face'),
         *([('C 盘体检', '_show_disk_audit', 'disc'),
            ('一键最小化', '_minimize_all', 'collapse')]
@@ -66,6 +67,10 @@ class OrbitMixin:
         """
         items = getattr(self, '_orbit_items', None)
         return items if items else self._ORBIT_ITEMS
+
+    def _open_api_settings(self, focus_field=None):
+        from pet_ui.api_settings_ui import open_settings
+        open_settings(self.root, focus_field)
 
     def _orbit_metrics(self):
         return PANEL_W, PANEL_H

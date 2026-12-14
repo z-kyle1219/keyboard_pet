@@ -348,8 +348,13 @@ class WeatherMixin:
     """天气气泡：作为 Mixin 混入 PetApp。"""
 
     def _open_weather(self):
+        from api_settings import value
         from weather import load_coordinates
 
+        for name in ('QWEATHER_HOST', 'QWEATHER_KEY'):
+            if not value(name):
+                self._open_api_settings(name)
+                return
         try:
             coordinates = load_coordinates()
         except Exception:

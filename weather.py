@@ -16,16 +16,18 @@
 import json
 import os
 import re
+from pathlib import Path
 
 import requests
+import api_settings
 
+from config import BASE_DIR
 from logger import logger
 
-# 自动加载同目录下的 .env（无需手动注入环境变量）
+# 源码版读取项目目录，安装版读取用户数据目录。
 # 没有 .env 时静默跳过，仍可用系统环境变量
 try:
-    from pathlib import Path
-    _env_path = Path(__file__).with_name(".env")
+    _env_path = Path(BASE_DIR) / ".env"
     if _env_path.exists():
         for _line in _env_path.read_text(encoding="utf-8").splitlines():
             _line = _line.strip()
@@ -106,7 +108,7 @@ STRIP_END_HOUR = 24
 
 def _api_base():
     """从环境变量取 API Host，拼成 https 地址。"""
-    host = os.environ.get("QWEATHER_HOST")
+    host = api_settings.value("QWEATHER_HOST")
     if not host:
         raise RuntimeError("缺少环境变量 QWEATHER_HOST")
     return f"https://{host}"
@@ -114,21 +116,24 @@ def _api_base():
 
 def _api_key():
     """从环境变量取 API Key。"""
-    key = os.environ.get("QWEATHER_KEY")
+    key = api_settings.value("QWEATHER_KEY")
     if not key:
         raise RuntimeError("缺少环境变量 QWEATHER_KEY")
     return key
 
 
-def _get(path, coord, timeout=TIMEOUT):
+def _get(path, coord, timeout=TIMEOUT, *, credentials=None):
     """通用请求：返回解析后的 dict；失败返回 None。"""
     try:
-        url = f"{_api_base()}{path}"
-        params = {"location": coord, "key": _api_key()}
-        resp = requests.get(url, params=params, timeout=timeout)
+        base, key = credentials if credentials is not None else (_api_base(), _api_key())
+        url = f"{base}{path}"
+        params = {"location": coord, "key": key}
+        resp = requests.get(url, params=params, timeout=timeout, allow_redirects=False)
         data = resp.json()
     except Exception:
         logger.warning("天气请求失败 path=%s", path)
+        return None
+    if not isinstance(data, dict):
         return None
     if data.get("code") != "200":
         logger.warning("天气接口返回异常 code=%s path=%s",

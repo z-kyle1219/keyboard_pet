@@ -32,9 +32,14 @@ python main.py
 
 ## 安装包构建
 
+翻译和天气的凭据可在桌宠菜单「API 设置」填写。
+百度翻译需要 APP ID 和 API Key，和风天气需要 API Host 和 API Key。
+「测试连接」使用当前表单内容，「保存」即时生效。
+凭据保存在本机用户数据目录，调用额度以各自服务商账号为准。
+
 在 Windows 上运行 `packaging/build_windows.ps1 -Package installer`，
 生成带安装向导的 `dist/installer/KeyboardPet-Setup-*.exe`。
-安装版翻译优先读取 `BAIDU_APPID` 和 `BAIDU_KEY` 环境变量，也可在
+未在界面保存凭据时，安装版翻译也可读取 `BAIDU_APPID` 和 `BAIDU_KEY` 环境变量，或在
 `%LOCALAPPDATA%\KeyboardPet\.env` 配置同名变量。
 需要 Windows x64、Python 3.11、uv、PyInstaller 和 Inno Setup 6。
 
