@@ -269,15 +269,16 @@ class ClipboardMixin:
         if item is None:
             return False
         try:
+            hwnd = self.root.winfo_id()
             if item.kind == KIND_IMAGE:
-                ok = write_image(item.png)
+                ok = write_image(item.png, hwnd)
             else:
-                ok = write_text(item.text)
+                ok = write_text(item.text, hwnd)
         except Exception:
             logger.exception('写回剪贴板失败')
             return False
         watcher = getattr(self, '_clip_watcher', None)
-        if watcher is not None:
+        if ok and watcher is not None:
             try:
                 watcher.mark_self_write()
             except Exception:

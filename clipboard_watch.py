@@ -34,6 +34,8 @@ POLL_INTERVAL = 0.35
 
 CF_TEXT = 1
 CF_DIB = 8
+CF_DIBV5 = 17
+CF_BITMAP = 2
 CF_UNICODETEXT = 13
 
 GMEM_MOVEABLE = 0x0002
@@ -90,6 +92,8 @@ if sys.platform == 'win32':
         _kernel32.GlobalAlloc.restype = ctypes.c_void_p
         _kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
         _kernel32.GlobalLock.restype = ctypes.c_void_p
+        _kernel32.GlobalSize.argtypes = [wintypes.HANDLE]
+        _kernel32.GlobalSize.restype = ctypes.c_size_t
         _kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
         _kernel32.GlobalUnlock.restype = wintypes.BOOL
         _kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
@@ -156,6 +160,28 @@ def is_excluded_locked():
     return False
 
 
+def _read_mime_png():
+    fmt = _fmt_id('image/png')
+    if not fmt or not _user32.OpenClipboard(None):
+        return None
+    try:
+        if is_excluded_locked():
+            return None
+        handle = _user32.GetClipboardData(fmt)
+        size = _kernel32.GlobalSize(handle) if handle else 0
+        if not 0 < size <= MAX_IMAGE_PIXELS * 4:
+            return None
+        ptr = _kernel32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.string_at(ptr, size)
+        finally:
+            _kernel32.GlobalUnlock(handle)
+    finally:
+        _user32.CloseClipboard()
+
+
 def _grab_image():
     """读剪贴板里的位图，压成 PNG 字节。
 
@@ -169,9 +195,15 @@ def _grab_image():
         grabbed = ImageGrab.grabclipboard()
     except Exception:
         # 剪贴板被别的程序占着时 PIL 会抛异常，这很正常，直接跳过
-        return None
+        grabbed = None
     if not isinstance(grabbed, Image.Image):
-        return None
+        data = _read_mime_png()
+        if not data:
+            return None
+        try:
+            grabbed = Image.open(io.BytesIO(data), formats=['PNG'])
+        except (OSError, Image.DecompressionBombError):
+            return None
     width, height = grabbed.size
     if not width or not height:
         return None
@@ -192,48 +224,52 @@ def snapshot():
     """读一次剪贴板。
 
     返回：
-        ('text', 字符串)                  有文本
-        ('image', (png字节, 宽, 高))      只有图片
-        None                              没有可收内容，或被标记为「别记录」
+        返回 (条目列表, 是否需要重试)。
     """
     if not _api.available:
-        return None
+        return [], False
     if not _user32.OpenClipboard(None):
-        return None       # 被别的程序占着，这次放弃，下一轮再试
+        return [], True
+    items = []
     has_image = False
     try:
         if is_excluded_locked():
-            return None
+            return [], False
         if _user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
             text = _read_text_locked()
             if text and text.strip():
-                return ('text', text)
-        has_image = bool(_user32.IsClipboardFormatAvailable(CF_DIB))
+                items.append(('text', text))
+        has_image = any(
+            _user32.IsClipboardFormatAvailable(fmt)
+            for fmt in (CF_DIB, CF_DIBV5, CF_BITMAP, _fmt_id('PNG'), _fmt_id('image/png'))
+            if fmt
+        )
     except Exception:
         logger.exception('读取剪贴板失败')
-        return None
+        return [], False
     finally:
         _user32.CloseClipboard()
 
-    if not has_image:
-        return None
-    grabbed = _grab_image()
-    if grabbed is None:
-        return None
-    return ('image', grabbed)
+    if has_image:
+        grabbed = _grab_image()
+        if grabbed is None:
+            return items, True
+        items.append(('image', grabbed))
+    return items, False
 
 
 # ---------------------------------------------------------------- 对外写入
-def write_text(text):
+def write_text(text, hwnd=None):
     """把文本写回系统剪贴板。成功返回 True。"""
     if not _api.available or not isinstance(text, str):
         return False
     data = text.encode('utf-16-le') + b'\x00\x00'
-    if not _user32.OpenClipboard(None):
+    if not _user32.OpenClipboard(hwnd):
         return False
     handle = None
     try:
-        _user32.EmptyClipboard()
+        if not _user32.EmptyClipboard():
+            return False
         handle = _kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
         if not handle:
             return False
@@ -266,7 +302,7 @@ def _to_dib(png_bytes):
     return buf.getvalue()[14:]
 
 
-def write_image(png_bytes):
+def write_image(png_bytes, hwnd=None):
     """把图片写回系统剪贴板。成功返回 True。"""
     if not _api.available or not png_bytes:
         return False
@@ -275,11 +311,12 @@ def write_image(png_bytes):
     except Exception:
         logger.exception('图片转 DIB 失败')
         return False
-    if not _user32.OpenClipboard(None):
+    if not _user32.OpenClipboard(hwnd):
         return False
     handle = None
     try:
-        _user32.EmptyClipboard()
+        if not _user32.EmptyClipboard():
+            return False
         handle = _kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib))
         if not handle:
             return False
@@ -329,20 +366,31 @@ class ClipboardWatcher(threading.Thread):
     def run(self):
         if not _api.available:
             return
+        retry_seq = None
+        attempts = 0
         while not self._stop_event.wait(self._interval):
             try:
                 seq = sequence_number()
                 if seq == self._last_seq:
                     continue
-                self._last_seq = seq
                 if seq == self._ignore_seq:
+                    self._last_seq = seq
                     continue
-                snap = snapshot()
-                if snap is None:
+                if seq != retry_seq:
+                    retry_seq = seq
+                    attempts = 0
+                snapshots, should_retry = snapshot()
+                if sequence_number() != seq:
                     continue
-                item = self._absorb(snap)
-                if item is not None and self._on_change is not None:
-                    self._on_change(item)
+                if should_retry:
+                    attempts += 1
+                    if attempts < 3:
+                        continue
+                self._last_seq = seq
+                for snap in snapshots:
+                    item = self._absorb(snap)
+                    if item is not None and self._on_change is not None:
+                        self._on_change(item)
             except Exception:
                 # 监听线程绝不能死：一次异常只丢这一轮
                 logger.exception('剪贴板轮询异常')
